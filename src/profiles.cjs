@@ -390,6 +390,62 @@ ccc's /swap hook did not run, so nothing was swapped. Tell the user, in one sent
 <!-- ${SWAP_MARKER}: written by ccc, which keeps this file up to date. -->
 `;
 
+// /swap has to be in every session, not only the ones ccc starts: one that
+// /resume or Claude Code's background service opened, or a plain `claude`,
+// gets nothing from ccc's command line. So ccc's mod is also a plugin, installed
+// in every profile from a marketplace of ccc's own, ~/.claude-profiles/
+// marketplace, through Claude Code's own plugin commands. Claude Code loads a
+// plugin from a folder marketplace in place, so a new ccc reaches every profile.
+const SWAP_PLUGIN = "ccc-swap@ccc";
+
+function swapMarketplace(profilesDir) {
+  return path.join(profilesDir, "marketplace");
+}
+
+function swapModDir(profilesDir) {
+  return path.join(swapMarketplace(profilesDir), "ccc-swap");
+}
+
+function shippedSwapVersion(profilesDir) {
+  const manifest = readJsonFile(path.join(swapModDir(profilesDir), ".claude-plugin", "plugin.json"));
+  return manifest.status === "ok" && typeof manifest.value.version === "string" ? manifest.value.version : null;
+}
+
+// What Claude Code has recorded for the plugin in one profile: "off" when the
+// person turned it off, which ccc leaves alone, else its version or null.
+function installedSwapVersion(profileDir) {
+  const settings = readJsonFile(path.join(profileDir, "settings.json"));
+  const enabled = settings.status === "ok" && settings.value.enabledPlugins ? settings.value.enabledPlugins[SWAP_PLUGIN] : undefined;
+  if (enabled === false) return "off";
+  if (enabled !== true) return null;
+  const record = readJsonFile(path.join(profileDir, "plugins", "installed_plugins.json"));
+  const rows = record.status === "ok" && record.value.plugins ? record.value.plugins[SWAP_PLUGIN] : null;
+  const row = Array.isArray(rows) ? rows.find((r) => r && r.scope === "user") : null;
+  return row && typeof row.version === "string" ? row.version : null;
+}
+
+function claudePlugin(args, env) {
+  const { spawnSync } = require("child_process");
+  const run = spawnSync("claude", ["plugin", ...args], { env, encoding: "utf8", timeout: 90000, stdio: ["ignore", "pipe", "pipe"] });
+  return run.status === 0;
+}
+
+// Install the plugin in one profile, or bring it up to the version ccc ships.
+// Returns: current | installed | updated | off | not-shipped | failed.
+function ensureSwapPlugin(profileDir, { profilesDir, isDefault = false, run = claudePlugin, env = process.env } = {}) {
+  const shipped = shippedSwapVersion(profilesDir);
+  if (!shipped) return "not-shipped";
+  const installed = installedSwapVersion(profileDir);
+  if (installed === "off") return "off";
+  if (installed === shipped) return "current";
+  const childEnv = { ...env };
+  if (isDefault) delete childEnv.CLAUDE_CONFIG_DIR;
+  else childEnv.CLAUDE_CONFIG_DIR = profileDir;
+  if (!run(["marketplace", "add", swapMarketplace(profilesDir)], childEnv)) return "failed";
+  if (installed) return run(["update", SWAP_PLUGIN], childEnv) ? "updated" : "failed";
+  return run(["install", SWAP_PLUGIN], childEnv) ? "installed" : "failed";
+}
+
 // Every prompt passes through this hook, and starting node takes long enough to
 // notice, so the shell lets anything that is not /swap straight through. POSIX
 // only: the Windows launcher does not wire /swap.
@@ -446,7 +502,7 @@ function findTranscript(session, { home, configDir = process.env.CLAUDE_CONFIG_D
 //
 // Writes the merged settings to `file` and returns the arguments to start
 // Claude Code with. Throws when the user's --settings cannot be read.
-function swapSettingsArgs(args, file, profilesDir, modDir = path.join(profilesDir, "swap-mod")) {
+function swapSettingsArgs(args, file, profilesDir, modDir = swapModDir(profilesDir)) {
   let theirs = null;
   const rest = [];
   for (let i = 0; i < args.length; i++) {
@@ -496,7 +552,8 @@ function swapSettingsArgs(args, file, profilesDir, modDir = path.join(profilesDi
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
   // The mod draws /swap's list inside Claude Code; the hook above is what
-  // still catches /swap where a Claude Code cannot load it.
+  // still catches /swap where a Claude Code cannot load it. Installed as a
+  // plugin it loads by itself, and a second copy here would compete with it.
   const mod = modDir && fs.existsSync(path.join(modDir, ".claude-plugin", "plugin.json")) ? ["--plugin-dir", modDir] : [];
   return ["--settings", file, ...mod, ...rest];
 }
@@ -1256,8 +1313,11 @@ const USAGE = `usage: profiles.cjs <command> [args]
   swap-settings <file> <profile-dir> [-- args]
                                    add /swap to a launch: its command file, and its
                                    hook through --settings; prints the arguments
+  ensure-swap-plugin <profile-dir> install /swap's plugin in a profile, or update it
+  profile-dirs                     print every configured account's profile directory
   swap-hook                        Claude Code's UserPromptSubmit hook, for /swap
   swap-request <slot> <session>    /swap from ccc's mod: request the swap, close Claude Code
+  swap-handoff <slot> <session>    /swap with no ccc behind: print what to start ccc with
   swap-target <request>            print the account a /swap request asked for
   swap-args [--answer] <request> <from> <to> [-- args]
                                    print copy|same, then the arguments that reopen it
@@ -1370,11 +1430,35 @@ function main(argv) {
       let out = args;
       try {
         retireSwapCommand(profileDir);
-        out = swapSettingsArgs(args, file, p.profiles);
+        const plugin = process.env.CCC_SWAP_PLUGIN === "0" ? "skipped" : ensureSwapPlugin(profileDir, { profilesDir: p.profiles, isDefault: path.resolve(profileDir) === path.resolve(p.claude) });
+        const installed = ["current", "installed", "updated", "off"].includes(plugin);
+        out = swapSettingsArgs(args, file, p.profiles, installed ? null : undefined);
       } catch (err) {
         process.stderr.write(`  /swap is off for this launch: ${err.message}\n`);
       }
       process.stdout.write(out.map((arg) => `${arg}\0`).join(""));
+      return 0;
+    }
+
+    case "ensure-swap-plugin": {
+      // ensure-swap-plugin <profile-dir>: put /swap in every session of that
+      // profile, as install.sh does for each account. Prints what happened.
+      if (!rest[0] || rest.length !== 1) return usage();
+      const dir = rest[0] === "__DEFAULT__" ? p.claude : rest[0];
+      process.stdout.write(ensureSwapPlugin(dir, { profilesDir: p.profiles, isDefault: path.resolve(dir) === path.resolve(p.claude) }));
+      return 0;
+    }
+
+    case "profile-dirs": {
+      // Every configured account's profile directory, one per line.
+      const read = readConfig(p.config);
+      const config = read.status === "ok" ? read.config : defaultConfig();
+      const dirs = new Set();
+      for (const key of Object.keys(config.accounts)) {
+        const r = resolveAccount(config, key, p.profiles);
+        dirs.add(r.kind === "default" ? p.claude : r.dir);
+      }
+      process.stdout.write([...dirs].map((d) => d + "\n").join(""));
       return 0;
     }
 
@@ -1418,6 +1502,38 @@ function main(argv) {
         out = { reason: `ccc could not swap: ${err.message}` };
       }
       process.stdout.write(`${out ? out.reason : "Nothing was swapped."}\n`);
+      return 0;
+    }
+
+    case "swap-handoff": {
+      // swap-handoff <slot> <session-id>: /swap from a Claude Code that no ccc
+      // is waiting behind, as one /resume or the background service opened.
+      // The mod hands the terminal to ccc instead; this prints what to start it
+      // with, each ended by a NUL: the slot, then the arguments that carry the
+      // conversation on, at its effort and on the model it is on now.
+      const [slot, session] = rest;
+      if (!/^-?[0-9]+$/.test(slot || "") || !SESSION_ID.test(session || "") || rest.length !== 2) return usage();
+      const read = readConfig(p.config);
+      if (read.status !== "ok" && read.status !== "missing") return fail(`Cannot read ${p.config}: ${read.error.message}`);
+      const config = read.status === "missing" ? defaultConfig() : read.config;
+      const to = String(Number(slot.replace(/^-/, "")));
+      if (!Object.prototype.hasOwnProperty.call(config.accounts, to)) {
+        process.stderr.write(`There is no account ${to}. Type /swap on its own to pick from the list.\n`);
+        return 1;
+      }
+      const here = process.env.CLAUDE_CONFIG_DIR ? path.resolve(process.env.CLAUDE_CONFIG_DIR) : p.claude;
+      const target = resolveAccount(config, to, p.profiles);
+      if (path.resolve(target.kind === "default" ? p.claude : target.dir) === here) {
+        process.stderr.write(`This conversation is already on account ${to}.\n`);
+        return 1;
+      }
+      const saved = savedModel(path.join(here, "settings.json"));
+      const model =
+        saved && launchMode(config, to, { home: p.home }).mode === "claude" && !require("./chatgpt.cjs").isGptModelId(saved, gptModels(p.home))
+          ? saved
+          : null;
+      const effort = sessionEffort(findTranscript(session));
+      process.stdout.write([to, ...resumeArgs([], { session, effort, model })].map((arg) => `${arg}\0`).join(""));
       return 0;
     }
 
@@ -1629,6 +1745,10 @@ module.exports = {
   swapHookCommand,
   retireSwapCommand,
   findTranscript,
+  SWAP_PLUGIN,
+  swapModDir,
+  installedSwapVersion,
+  ensureSwapPlugin,
   swapSettingsArgs,
   sessionEffort,
   swapHook,

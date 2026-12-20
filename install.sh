@@ -107,12 +107,28 @@ ok "Installed chatgpt.cjs, translate.cjs and router.cjs"
 # questions about copying a conversation to another account ──
 info "Installing /swap..."
 cp "$SCRIPT_DIR/src/answer-copy.py" "$PROFILES_DIR/answer-copy.py"
-rm -rf "$PROFILES_DIR/swap-mod"
-mkdir -p "$PROFILES_DIR/swap-mod"
-cp -R "$SCRIPT_DIR/mod/ccc-swap/." "$PROFILES_DIR/swap-mod/"
-ok "Installed answer-copy.py and the /swap mod -> $PROFILES_DIR/swap-mod"
+# The mod comes as a plugin (ccc-swap) in a marketplace of ccc's own; the
+# swap-mod folder is where an earlier ccc kept it.
+rm -rf "$PROFILES_DIR/marketplace" "$PROFILES_DIR/swap-mod"
+mkdir -p "$PROFILES_DIR/marketplace"
+cp -R "$SCRIPT_DIR/mod/." "$PROFILES_DIR/marketplace/"
+ok "Installed answer-copy.py and the /swap plugin -> $PROFILES_DIR/marketplace"
 if ! command -v python3 >/dev/null 2>&1; then
     warn "python3 was not found: /swap still works, but Claude Code's questions about copying a conversation to another account are yours to answer"
+fi
+# Every account gets the plugin, so /swap is in every session however it is
+# opened: by ccc, by /resume, by Claude Code's background service, or by a
+# plain claude. ccc also does this on launch for an account added later.
+if command -v claude >/dev/null 2>&1 && [[ "${CCC_SWAP_PLUGIN-1}" != 0 ]]; then
+    while IFS= read -r profile_dir; do
+        [[ -n "$profile_dir" ]] || continue
+        result="$(node "$PROFILES_LIB" ensure-swap-plugin "$profile_dir")"
+        case "$result" in
+            current | installed | updated) ok "/swap is in every session of $profile_dir" ;;
+            off) info "/swap is turned off in $profile_dir (claude plugin enable ccc-swap@ccc turns it on)" ;;
+            *) warn "Could not add /swap to $profile_dir ($result); ccc adds it when it starts that account" ;;
+        esac
+    done < <(node "$PROFILES_LIB" profile-dirs)
 fi
 
 # ── Copy config (if not exists) ──────────────────────────────

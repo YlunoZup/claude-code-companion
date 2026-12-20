@@ -14,7 +14,7 @@ import { gitBashCannotUse, IS_WINDOWS, makeSandbox, usageAnswer } from "./helper
 // Every launch carries /swap's hook in a --settings file of its own, put in
 // front of the arguments; the tests under "/swap" check it. Everywhere else it
 // is set aside, so those tests go on asserting exactly what reaches claude.
-const SWAP_SETTINGS = /^--settings (\S*ccc-swap\.[^/\s]+\/settings\.json)(?: --plugin-dir \S+\/swap-mod)?(?: |$)/;
+const SWAP_SETTINGS = /^--settings (\S*ccc-swap\.[^/\s]+\/settings\.json)(?: --plugin-dir \S+[\\/](?:swap-mod|ccc-swap))?(?: |$)/;
 
 /** Parse the last recorded stub invocation. */
 function lastCall(sb) {
@@ -793,7 +793,7 @@ describe("ccc and the GPT models", () => {
   // cmd.exe hands a .cmd stub its arguments still quoted.
   // The /swap mod rides along through the router as well; set aside like the
   // rest of /swap's plumbing, so these assert the routing alone.
-  const plain = (args) => args.replace(/"/g, "").replace(/ --plugin-dir \S+\/swap-mod(?= |$)/, "");
+  const plain = (args) => args.replace(/"/g, "").replace(/ --plugin-dir \S+[\\/](?:swap-mod|ccc-swap)(?= |$)/, "");
 
   before(() => {
     sb = makeSandbox();
@@ -1041,7 +1041,7 @@ describe("/swap carries the conversation to another account", { skip: IS_WINDOWS
       const settings = join(sb.profilesDir, "account3", "settings.json");
       if (existsSync(settings)) assert.equal(sb.readJson(settings).hooks, undefined);
       // The mod rides along on the same launch, and /swap is its alone.
-      assert.match(calls[0], new RegExp(`--plugin-dir ${join(sb.profilesDir, "swap-mod").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `));
+      assert.match(calls[0], new RegExp(`--plugin-dir ${join(sb.profilesDir, "marketplace", "ccc-swap").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `));
       for (const dir of ["account3", "account2"]) {
         assert.equal(existsSync(join(sb.profilesDir, dir, "commands", "swap.md")), false);
       }
@@ -1184,6 +1184,36 @@ describe("/swap carries the conversation to another account", { skip: IS_WINDOWS
       assert.equal(r.status, 0, r.stderr);
       assert.match(sb.calls().filter((l) => l.startsWith("swap-env "))[1], /tty=\[no\]/);
       assert.match(r.stderr, /choose "Copy to work@example\.com and continue", then Continue/);
+    } finally {
+      done();
+    }
+  });
+
+  test("each account gets /swap's plugin once, through claude plugin, and then no --plugin-dir", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const r = sb.ccc(["2"], { env: { ...env(), CCC_SWAP_PLUGIN: "1" } });
+      assert.equal(r.status, 0, r.stderr);
+      const calls = claudeCalls(sb);
+      const dir = join(sb.profilesDir, "account2");
+      const market = join(sb.profilesDir, "marketplace");
+      assert.equal(calls[0], `claude cfg=[${dir}] args=[plugin marketplace add ${market}]`);
+      assert.equal(calls[1], `claude cfg=[${dir}] args=[plugin install ccc-swap@ccc]`);
+      assert.equal(parseCall(calls[2]).args, "--dangerously-skip-permissions");
+      assert.doesNotMatch(calls[2], /--plugin-dir/);
+    } finally {
+      done();
+    }
+  });
+
+  test("a ccc started from a /swap hand-off answers the copy questions on its first launch", { skip: !PYTHON3 && "python3 is not installed" }, () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const r = sb.ccc(["2", "--resume", SESSION], { env: { ...env(), CCC_ANSWER_COPY: "1" } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(sb.calls().find((l) => l.startsWith("swap-env ")), /tty=\[yes\]/);
     } finally {
       done();
     }

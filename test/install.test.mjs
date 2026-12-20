@@ -34,18 +34,39 @@ describe("install.sh", () => {
   // statusline.js is CommonJS with a .js extension. Without this marker, an
   // unrelated ~/package.json declaring {"type":"module"} makes Node parse it as
   // ESM and the statusline dies on every refresh.
-  test("installs /swap: the answer-copy relay and the Claude Code mod", () => {
+  test("installs /swap: the answer-copy relay, and the plugin in ccc's own marketplace", () => {
     const sb = makeSandbox();
     try {
+      mkdirSync(join(sb.profilesDir, "swap-mod"), { recursive: true });
       assert.equal(sb.install().status, 0);
       assert.ok(existsSync(join(sb.profilesDir, "answer-copy.py")));
+      assert.ok(existsSync(join(sb.profilesDir, "marketplace", ".claude-plugin", "marketplace.json")));
       for (const part of [[".claude-plugin", "plugin.json"], ["hooks", "hooks.json"], ["hooks", "register.ts"]]) {
-        assert.ok(existsSync(join(sb.profilesDir, "swap-mod", ...part)), part.join("/"));
+        assert.ok(existsSync(join(sb.profilesDir, "marketplace", "ccc-swap", ...part)), part.join("/"));
       }
-      // Installing again replaces the mod rather than layering over it.
-      writeFileSync(join(sb.profilesDir, "swap-mod", "hooks", "stale.ts"), "");
+      assert.equal(existsSync(join(sb.profilesDir, "swap-mod")), false, "an earlier ccc's swap-mod folder is taken out");
+      // Installing again replaces the marketplace rather than layering over it.
+      writeFileSync(join(sb.profilesDir, "marketplace", "ccc-swap", "hooks", "stale.ts"), "");
       assert.equal(sb.install().status, 0);
-      assert.equal(existsSync(join(sb.profilesDir, "swap-mod", "hooks", "stale.ts")), false);
+      assert.equal(existsSync(join(sb.profilesDir, "marketplace", "ccc-swap", "hooks", "stale.ts")), false);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("puts the /swap plugin in every configured account through claude plugin", { skip: IS_WINDOWS && "install.sh is for macOS and Linux" }, () => {
+    const sb = makeSandbox();
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 1: { name: "One", configDir: null }, 2: { name: "Two", configDir: "account2" } } });
+      delete sb.env.CCC_SWAP_PLUGIN; // the sandbox turns it off for every other test
+      const r = sb.install();
+      assert.equal(r.status, 0, r.stderr);
+      const market = join(sb.profilesDir, "marketplace");
+      const calls = sb.calls().filter((l) => l.includes("args=[plugin "));
+      for (const cfg of ["<unset>", join(sb.profilesDir, "account2")]) {
+        assert.ok(calls.includes(`claude cfg=[${cfg}] args=[plugin marketplace add ${market}]`), `marketplace for ${cfg}:\n${calls.join("\n")}`);
+        assert.ok(calls.includes(`claude cfg=[${cfg}] args=[plugin install ccc-swap@ccc]`), `install for ${cfg}`);
+      }
     } finally {
       sb.cleanup();
     }

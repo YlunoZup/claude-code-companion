@@ -1704,10 +1704,12 @@ describe("swapSettingsArgs and the mod", () => {
     try {
       const file = join(sb.root, "s.json");
       assert.deepEqual(profiles.swapSettingsArgs(["-c"], file, sb.profilesDir), ["--settings", file, "-c"]);
-      sb.writeJson(join(sb.profilesDir, "swap-mod", ".claude-plugin", "plugin.json"), { name: "ccc-swap" });
+      sb.writeJson(join(sb.profilesDir, "marketplace", "ccc-swap", ".claude-plugin", "plugin.json"), { name: "ccc-swap" });
       assert.deepEqual(profiles.swapSettingsArgs(["-c"], file, sb.profilesDir), [
-        "--settings", file, "--plugin-dir", join(sb.profilesDir, "swap-mod"), "-c",
+        "--settings", file, "--plugin-dir", join(sb.profilesDir, "marketplace", "ccc-swap"), "-c",
       ]);
+      // Installed as a plugin, it loads by itself: no second copy.
+      assert.deepEqual(profiles.swapSettingsArgs(["-c"], file, sb.profilesDir, null), ["--settings", file, "-c"]);
     } finally {
       sb.cleanup();
     }
@@ -1794,6 +1796,106 @@ describe("swapPlan, on Claude Code's question about whose conversation it is", (
       const plan = profiles.swapPlan({ home: sb.home, request, from: "3", to: "3", args: [] });
       assert.equal(plan.hint, null);
       assert.equal(plan.line, "Client: reopening this conversation");
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("ensureSwapPlugin", () => {
+  // Stands in for `claude plugin`, writing the records Claude Code would.
+  function fakeClaude(profileDir, version) {
+    const calls = [];
+    const run = (args, env) => {
+      calls.push(`${env.CLAUDE_CONFIG_DIR ?? "<unset>"} ${args.join(" ")}`);
+      if (args[0] === "install" || args[0] === "update") {
+        mkdirSync(profileDir, { recursive: true });
+        const settings = join(profileDir, "settings.json");
+        const current = existsSync(settings) ? JSON.parse(readFileSync(settings, "utf8")) : {};
+        writeFileSync(settings, JSON.stringify({ ...current, enabledPlugins: { ...(current.enabledPlugins || {}), [profiles.SWAP_PLUGIN]: true } }));
+        mkdirSync(join(profileDir, "plugins"), { recursive: true });
+        writeFileSync(join(profileDir, "plugins", "installed_plugins.json"), JSON.stringify({ plugins: { [profiles.SWAP_PLUGIN]: [{ scope: "user", version }] } }));
+      }
+      return true;
+    };
+    return { calls, run };
+  }
+  const ship = (sb, version) => sb.writeJson(join(sb.profilesDir, "marketplace", "ccc-swap", ".claude-plugin", "plugin.json"), { name: "ccc-swap", version });
+
+  test("installs it once, then leaves it be", () => {
+    const sb = makeSandbox();
+    try {
+      ship(sb, "0.2.0");
+      const dir = join(sb.profilesDir, "account2");
+      const fake = fakeClaude(dir, "0.2.0");
+      assert.equal(profiles.ensureSwapPlugin(dir, { profilesDir: sb.profilesDir, run: fake.run }), "installed");
+      assert.deepEqual(fake.calls, [`${dir} marketplace add ${join(sb.profilesDir, "marketplace")}`, `${dir} install ccc-swap@ccc`]);
+      assert.equal(profiles.ensureSwapPlugin(dir, { profilesDir: sb.profilesDir, run: fake.run }), "current");
+      assert.equal(fake.calls.length, 2);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("brings an older version up to the one ccc ships, and the default profile has no CLAUDE_CONFIG_DIR", () => {
+    const sb = makeSandbox();
+    try {
+      ship(sb, "0.3.0");
+      const fake = fakeClaude(sb.claudeDir, "0.3.0");
+      sb.writeJson(join(sb.claudeDir, "settings.json"), { enabledPlugins: { "ccc-swap@ccc": true } });
+      sb.writeJson(join(sb.claudeDir, "plugins", "installed_plugins.json"), { plugins: { "ccc-swap@ccc": [{ scope: "user", version: "0.2.0" }] } });
+      const env = { ...process.env, CLAUDE_CONFIG_DIR: "/somewhere/else" };
+      assert.equal(profiles.ensureSwapPlugin(sb.claudeDir, { profilesDir: sb.profilesDir, isDefault: true, run: fake.run, env }), "updated");
+      assert.deepEqual(fake.calls, [`<unset> marketplace add ${join(sb.profilesDir, "marketplace")}`, "<unset> update ccc-swap@ccc"]);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("a plugin the person turned off stays off, and a failure is reported, not hidden", () => {
+    const sb = makeSandbox();
+    try {
+      ship(sb, "0.2.0");
+      const dir = join(sb.profilesDir, "account2");
+      sb.writeJson(join(dir, "settings.json"), { enabledPlugins: { "ccc-swap@ccc": false } });
+      assert.equal(profiles.ensureSwapPlugin(dir, { profilesDir: sb.profilesDir, run: () => assert.fail("ran") }), "off");
+      const other = join(sb.profilesDir, "account3");
+      assert.equal(profiles.ensureSwapPlugin(other, { profilesDir: sb.profilesDir, run: () => false }), "failed");
+      assert.equal(profiles.ensureSwapPlugin(other, { profilesDir: join(sb.root, "nowhere"), run: () => assert.fail("ran") }), "not-shipped");
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("swap-handoff", () => {
+  test("prints what to start ccc with: the slot, --resume, the effort, and the model the conversation is on", () => {
+    const sb = makeSandbox();
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 2: { name: "Work", configDir: "account2" }, 3: { name: "Client", configDir: "account3" } } });
+      sb.writeJson(join(sb.profilesDir, "account3", "settings.json"), { model: "opus[1m]" });
+      writeFileSync(join(sb.root, "t.jsonl"), "");
+      const projects = join(sb.claudeDir, "projects", "-p");
+      mkdirSync(projects, { recursive: true });
+      writeFileSync(join(projects, `${SID}.jsonl`), JSON.stringify(answer("max")) + "\n");
+      const r = sb.node("src/profiles.cjs", ["swap-handoff", "2", SID], { CLAUDE_CONFIG_DIR: join(sb.profilesDir, "account3") });
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(r.stdout.split("\0").filter(Boolean), ["2", "--resume", SID, "--effort", "max", "--model", "opus[1m]"]);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("refuses an account that does not exist, or the one it is on", () => {
+    const sb = makeSandbox();
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 2: { name: "Work", configDir: "account2" } } });
+      const nine = sb.node("src/profiles.cjs", ["swap-handoff", "9", SID], { CLAUDE_CONFIG_DIR: join(sb.profilesDir, "account2") });
+      assert.equal(nine.status, 1);
+      assert.match(nine.stderr, /no account 9/);
+      const same = sb.node("src/profiles.cjs", ["swap-handoff", "2", SID], { CLAUDE_CONFIG_DIR: join(sb.profilesDir, "account2") });
+      assert.equal(same.status, 1);
+      assert.match(same.stderr, /already on account 2/);
     } finally {
       sb.cleanup();
     }

@@ -199,6 +199,12 @@ run_account() {
     trap 'rm -rf "$SWAP_DIR"' EXIT
     export CCC_SWAP_FILE="$SWAP_DIR/request.json" CCC_SUPERVISOR_PID=$$
 
+    # Started by /swap from a Claude Code that no ccc was behind: the
+    # conversation is moving to another account, so Claude Code will ask to
+    # copy it, and the first launch answers that as a swap here would.
+    if [[ "${CCC_ANSWER_COPY-}" == 1 ]] && can_answer_copy; then ANSWER_NEXT=1; fi
+    unset CCC_ANSWER_COPY
+
     while :; do
         rm -f "$CCC_SWAP_FILE"
         export CCC_SLOT="$slot"

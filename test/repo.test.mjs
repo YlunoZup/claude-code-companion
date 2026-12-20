@@ -111,6 +111,7 @@ describe("the installers ship what they reference", () => {
     join("bin", "ccc"),
     join("bin", "ccc.bat"),
     join("src", "answer-copy.py"),
+    join("mod", ".claude-plugin", "marketplace.json"),
     join("mod", "ccc-swap", ".claude-plugin", "plugin.json"),
     join("mod", "ccc-swap", "hooks", "hooks.json"),
     join("mod", "ccc-swap", "hooks", "register.ts"),

@@ -14,10 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   question dialog, each with how much of its usage is left; the conversation
   then carries on on the account picked, at the same effort level and on the
   same model. Nothing reaches the model, so it works on an account that is out
-  of usage. It comes as a Claude Code mod (`mod/ccc-swap`, installed to
-  `~/.claude-profiles/swap-mod`) that `ccc` loads with `--plugin-dir` on every
-  launch, with a `UserPromptSubmit` hook, passed through each launch's own
-  `--settings` file, for a Claude Code that cannot load it.
+  of usage. It comes as a Claude Code plugin, `ccc-swap`, in a marketplace of
+  ccc's own (`mod/`, installed to `~/.claude-profiles/marketplace`), which
+  `install.sh` and `ccc` install in every account with `claude plugin`, so
+  `/swap` is in every session however it was opened, including ones `/resume`
+  or Claude Code's background service opened. In a session no `ccc` is behind,
+  `/swap` hands the terminal to `ccc` on the account picked. A
+  `UserPromptSubmit` hook, passed through each launch's own `--settings` file,
+  covers a Claude Code that cannot load the plugin.
 - Moving a conversation to another Claude login, Claude Code asks twice whether
   to copy it over; `answer-copy.py` now answers both, pressing Enter only on the
   option it has just seen highlighted and leaving anything else to the person.

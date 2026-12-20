@@ -7,8 +7,16 @@ import type { Register } from 'claude-code'
 // conversation on the account picked, and answers Claude Code's questions
 // about copying it there.
 //
-// ccc loads this with --plugin-dir on every launch it waits behind. The work
-// is profiles.cjs's: this only asks and shows.
+// ccc installs this as a plugin in every account, so it is in every session,
+// however that session was opened. The work is profiles.cjs's: this only asks,
+// shows, and hands over.
+
+// For a Claude Code that no ccc waits behind: hand the terminal to ccc on the
+// account picked, the way Claude Code hands it to an editor, leaving out what
+// marks the process as run from inside this one.
+const HANDOFF =
+  'exec env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION -u CLAUDE_CODE_SESSION_ATTENDED ' +
+  '-u CLAUDE_PID -u CLAUDE_PROJECT_DIR -u CLAUDE_PLUGIN_ROOT -u CLAUDE_PLUGIN_DATA -u CCC_SWAP_MOD ccc "$@"'
 
 type Account = {
   key: string
@@ -89,10 +97,34 @@ export const register: Register = on => {
     }
 
     const session = await $.session.id()
-    const done = await $.process.run(['node', `${profiles}/profiles.cjs`, 'swap-request', target, session], {
+    if (await $.env.get('CCC_SWAP_FILE')) {
+      // ccc is waiting behind this Claude Code, and reopens the conversation here.
+      const done = await $.process.run(['node', `${profiles}/profiles.cjs`, 'swap-request', target, session], {
+        env,
+        timeoutMs: 30000,
+      })
+      return said(done.stdout.trim() || done.stderr.trim() || 'ccc could not swap.')
+    }
+
+    // Nothing is waiting behind this one: /resume, the background service or a
+    // plain `claude` opened it. ccc takes the terminal instead, carries the
+    // conversation on, and answers Claude Code's questions about copying it.
+    const plan = await $.process.run(['node', `${profiles}/profiles.cjs`, 'swap-handoff', target, session], {
       env,
       timeoutMs: 30000,
     })
-    return said(done.stdout.trim() || done.stderr.trim() || 'ccc could not swap.')
+    const argv = plan.stdout.split('\0').filter(arg => arg !== '')
+    if (plan.exitCode !== 0 || argv.length < 2) return said(plan.stderr.trim() || 'ccc could not swap.')
+    try {
+      await $.process.run(['/bin/sh', '-c', HANDOFF, 'ccc', ...argv], { env: { CCC_ANSWER_COPY: '1' }, terminal: true })
+    } catch (err) {
+      const rest = argv.slice(1).join(' ')
+      return said(`ccc could not take the terminal (${String(err)}). Quit this one and run:  ccc ${argv[0]} ${rest}`)
+    }
+    // Back here only once that Claude Code has closed. The conversation went on
+    // there, so this copy of it is behind, and closes too.
+    const pid = env.CLAUDE_PID
+    if (pid) await $.process.run(['/bin/sh', '-c', 'sleep 0.3; kill -TERM "$1"', 'ccc-swap', pid], { timeoutMs: 5000 })
+    return said('The conversation carried on on the other account.')
   })
 }

@@ -82,15 +82,17 @@ When an account runs out, or any time you would rather be on another one, type t
 
 Claude Code reloads for a second or two on the way, because a running Claude Code stays on the account it started with. It also remembers which Claude account a conversation belongs to, and before one continues under another it asks twice: whether to copy the conversation to this account, then to confirm. `ccc` answers both for you, so the swap needs no hand on the keyboard. It presses Enter only on the option it has just seen highlighted, by that option's full wording; a screen it does not recognise, or a key you press meanwhile, leaves the question to you. Any other question Claude Code asks on the way, such as whether to trust the folder, is yours. The conversation goes on as a copy owned by the new account, and the original stays with the account that started it. Set `CCC_SWAP_ANSWER=0` to answer those two yourself; `ccc` then says which answers carry on.
 
-Nothing needs setting up: `install.sh` installs it, and every Claude Code that `ccc` starts has it. What is installed:
+Nothing needs setting up: `install.sh` installs it, and `/swap` is then in every session of every account, however the session was opened: by `ccc`, by `/resume`, by Claude Code's background service, or by a plain `claude`. What is installed:
 
-- **`~/.claude-profiles/swap-mod`**, a Claude Code mod (plugin) that `ccc` loads with `--plugin-dir` on every launch. It adds `/swap`, shows the list, and hands the swap to `ccc`.
+- **The `ccc-swap` plugin**, from a marketplace of `ccc`'s own in `~/.claude-profiles/marketplace`, installed in each account with Claude Code's own `claude plugin` commands (which add it to that account's `settings.json`). It adds `/swap` and shows the list. `install.sh` installs it in every account in `config.json`, and `ccc` installs it in an account added later the first time it starts it; a new `ccc` brings the plugin up to date the same way. `claude plugin disable ccc-swap@ccc` turns it off for an account, and `ccc` leaves it off.
 - **`~/.claude-profiles/answer-copy.py`**, which starts the reopened Claude Code in a terminal of its own and gives the two answers. It needs `python3`; without it, `/swap` still works and the two questions are yours.
-- **A `UserPromptSubmit` hook**, through a `--settings` file of each launch's own (merged with any `--settings` you pass), for a Claude Code too old to load the mod: there `/swap` closes Claude Code, shows `ccc`'s own account picker, and reopens the conversation on the account picked.
+- **A `UserPromptSubmit` hook**, through a `--settings` file of each launch's own (merged with any `--settings` you pass), for a Claude Code too old to load the plugin: there `/swap` closes Claude Code, shows `ccc`'s own account picker, and reopens the conversation on the account picked.
 
-How it fits together: `ccc` stays running behind Claude Code instead of handing the terminal over. `/swap` leaves a request with the conversation and its effort level for that `ccc`, and asks Claude Code to close; `ccc` starts the chosen account with `--resume <conversation> --effort <level>` plus the options you started with (`-c`, `--resume` and the opening prompt are dropped, since the conversation already has them). The model is the one the account you left was set to, so an `opus[1m]` conversation keeps its 1M-token context; an account on the GPT models keeps its own. All accounts share one session history, which is what lets the conversation follow. Your `settings.json` is not changed.
+How it fits together: `ccc` stays running behind every Claude Code it starts instead of handing the terminal over. `/swap` there leaves a request with the conversation and its effort level for that `ccc`, and asks Claude Code to close; `ccc` starts the chosen account with `--resume <conversation> --effort <level>` plus the options you started with (`-c`, `--resume` and the opening prompt are dropped, since the conversation already has them). In a session no `ccc` is behind, such as one `/resume` or the background service opened, `/swap` hands the terminal to `ccc` on the chosen account instead, the way Claude Code hands it to an editor, and the conversation carries on there the same way; when you quit it, the session you swapped from closes too, since the conversation moved on without it. The model is the one the account you left was set to, so an `opus[1m]` conversation keeps its 1M-token context; an account on the GPT models keeps its own. All accounts share one session history, which is what lets the conversation follow.
 
-`/swap` needs a Claude Code that `ccc` started, on macOS or Linux. Typed in one started any other way, or by an older `ccc`, it changes nothing and says how to carry on: quit, then `ccc <n> --resume <the conversation's id>`.
+A session that was already open before `/swap` was installed has not loaded it, and needs opening again once.
+
+`/swap` works on macOS and Linux; the Windows launcher does not offer it yet.
 
 ## GPT Models
 
@@ -402,7 +404,8 @@ claude-code-companion/
 │   ├── answer-copy.py          # /swap: answers Claude Code's copy-to-this-account questions
 │   └── statusline.js           # Statusline (account, model, branch, directory, context)
 ├── mod/
-│   └── ccc-swap/               # /swap inside Claude Code: a Claude Code mod ccc loads
+│   ├── .claude-plugin/         # marketplace.json: ccc's own plugin marketplace
+│   └── ccc-swap/               # /swap inside Claude Code: the plugin (a Claude Code mod)
 ├── test/                       # Test suite (node --test, no dependencies)
 ├── .github/workflows/ci.yml    # Cross-platform CI
 └── config.example.json         # Example account configuration

@@ -73,6 +73,9 @@ export function makeSandbox(opts = {}) {
     // longer than the production default. Without this the statusline tests
     // are flaky under load rather than wrong.
     CCC_GIT_TIMEOUT_MS: "60000",
+    // ccc installs /swap's plugin through `claude plugin`; the stub would only
+    // log that, on every launch. The tests that check it turn this back on.
+    CCC_SWAP_PLUGIN: "0",
   };
   for (const key of Object.keys(env)) {
     if (key.startsWith("ANTHROPIC_") || ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CCC_ROUTER", "CCC_GPT_PROFILE", "CCC_OPENAI_API_URL", "CCC_CHATGPT_AUTH_URL"].includes(key)) delete env[key];
