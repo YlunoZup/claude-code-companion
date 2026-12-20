@@ -492,7 +492,8 @@ describe("ccc.bat and the GPT models", { skip }, () => {
   after(() => sb.cleanup());
 
   const identityDir = (profile) => profile ? join(chatgptDir(), "accounts", profile) : chatgptDir();
-  const lastGptProfile = () => sb.calls().filter((line) => line.startsWith("gpt-profile=")).at(-1);
+  // The stub's echo ends each line with CRLF on Windows: compare without the CR.
+  const lastGptProfile = () => sb.calls().filter((line) => line.startsWith("gpt-profile=")).at(-1)?.replace(/\r$/, "");
   function signIn(profile) {
     sb.writeJson(join(identityDir(profile), "auth.json"), {
       client_id: "oaiapp_test",

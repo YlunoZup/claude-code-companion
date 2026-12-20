@@ -26,6 +26,8 @@ const out = (s) => process.stdout.write(s);
 const mode = process.env.FAKE_MODE;
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 process.on("SIGTERM", () => { log("sigterm"); process.exit(143); });
+// Keys sent before this are lost on a slow machine, so the tests wait for it.
+out("FAKE-LISTENING\r\n");
 
 if (mode === "none") {
   let got = "";
@@ -106,8 +108,29 @@ function run({ mode, input = [], env = {}, killAfterMs = null }) {
     });
     let stdout = "";
     child.stdout.on("data", (d) => (stdout += d.toString()));
-    for (const { atMs, data } of input) setTimeout(() => child.stdin.write(data), atMs);
-    if (killAfterMs) setTimeout(() => child.kill("SIGTERM"), killAfterMs);
+    // Each input goes after `afterText` has been drawn (the fake listening, by
+    // default), and `atMs` after that: not after a fixed time from the start,
+    // which a slow machine outruns.
+    const pending = input.map((item) => ({ afterText: "FAKE-LISTENING", ...item, sent: false }));
+    const feed = () => {
+      for (const item of pending) {
+        if (!item.sent && stdout.includes(item.afterText)) {
+          item.sent = true;
+          setTimeout(() => child.stdin.write(item.data), item.atMs || 0);
+        }
+      }
+    };
+    child.stdout.on("data", feed);
+    // The signal too waits for the fake to be listening, so its handler is in place.
+    let killing = false;
+    if (killAfterMs) {
+      child.stdout.on("data", () => {
+        if (!killing && stdout.includes("FAKE-LISTENING")) {
+          killing = true;
+          setTimeout(() => child.kill("SIGTERM"), killAfterMs);
+        }
+      });
+    }
     const guard = setTimeout(() => child.kill("SIGKILL"), 20000);
     child.on("exit", (code, signal) => {
       clearTimeout(guard);
@@ -149,14 +172,14 @@ describe("answer-copy.py", { skip }, () => {
   test("a key the person presses hands the question back", async () => {
     // While it is still on its way to Copy: listening from 500 ms, Copy reached at
     // about 800 ms, Enter no sooner than 600 ms after that.
-    const r = await run({ mode: "copy", input: [{ atMs: 900, data: "x" }], env: { FAKE_DEAF_MS: "200", FAKE_LIFETIME_MS: "4000" } });
+    const r = await run({ mode: "copy", input: [{ afterText: "belongs to another account", atMs: 600, data: "x" }], env: { FAKE_DEAF_MS: "200", FAKE_LIFETIME_MS: "4000" } });
     assert.equal(r.code, 5, r.lines.join("\n"));
     assert.ok(r.lines.includes("typed x"));
     assert.ok(r.lines.includes("timeout enters=0"), r.lines.join("\n"));
   });
 
   test("the terminal's own replies, such as focus changes, do not count as the person", async () => {
-    const r = await run({ mode: "copy", input: [{ atMs: 450, data: "\x1b[I" }, { atMs: 500, data: "\x1b[?62;c" }] });
+    const r = await run({ mode: "copy", input: [{ afterText: "belongs to another account", atMs: 150, data: "\x1b[I" }, { afterText: "belongs to another account", atMs: 200, data: "\x1b[?62;c" }] });
     assert.equal(r.code, 0, r.lines.join("\n"));
     assert.deepEqual(r.lines.filter((l) => /^(owner|confirm): /.test(l)), ["owner: Copy to me@example.com and continue", "confirm: Continue"]);
   });
@@ -164,20 +187,20 @@ describe("answer-copy.py", { skip }, () => {
   test("a question of another kind first, such as trusting the folder, is left to the person, and the copy questions after it still answered", async () => {
     // The watch for the first question is shorter than the person takes over
     // the trust question, so only seeing it on screen keeps the watch going.
-    const r = await run({ mode: "trust-first", input: [{ atMs: 1500, data: "y" }], env: { CCC_ANSWER_WATCH_MS: "700", FAKE_LIFETIME_MS: "8000" } });
+    const r = await run({ mode: "trust-first", input: [{ afterText: "Trust this folder", atMs: 1500, data: "y" }], env: { CCC_ANSWER_WATCH_MS: "700", FAKE_LIFETIME_MS: "8000" } });
     assert.equal(r.code, 0, r.lines.join("\n"));
     assert.ok(!r.lines.some((l) => l.startsWith("trust ignored")), "nothing was pressed at the trust question");
     assert.deepEqual(r.lines.filter((l) => /^(owner|confirm): /.test(l)), ["owner: Copy to me@example.com and continue", "confirm: Continue"]);
   });
 
   test("without a question, everything passes straight through, exit status included", async () => {
-    const r = await run({ mode: "none", input: [{ atMs: 200, data: "hello\r" }] });
+    const r = await run({ mode: "none", input: [{ data: "hello\r" }] });
     assert.equal(r.code, 7);
     assert.match(r.stdout, /got hello/);
   });
 
   test("SIGTERM, as /swap sends it, reaches Claude Code, and its status comes back", async () => {
-    const r = await run({ mode: "none", killAfterMs: 400 });
+    const r = await run({ mode: "none", killAfterMs: 200 });
     assert.equal(r.code, 143);
     assert.ok(r.lines.includes("sigterm"));
   });
