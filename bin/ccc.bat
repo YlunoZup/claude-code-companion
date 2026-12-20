@@ -35,6 +35,13 @@ set "ARG1=%~1"
 :: "%1 %2 ... %9" form silently dropped everything past the ninth.
 set "REST="
 for /f "tokens=1,*" %%a in ("%*") do set "REST=%%b"
+:: All of them, for the picker, which starts the account it is given with them.
+set "ALL_ARGS="
+for /f "tokens=*" %%a in ("%*") do set "ALL_ARGS=%%a"
+:: Arguments go from one part of this script to the next in a variable,
+:: SLOT_ARGS for :launch_slot and LAUNCH_ARGS for :launch, never as a quoted
+:: call parameter: cmd.exe splits that at the first quote inside it, which
+:: cut a prompt such as --append-system-prompt "a b c" short.
 
 if /i "%ARG1%"=="help" goto :help
 if /i "%ARG1%"=="-h" goto :help
@@ -161,7 +168,8 @@ if not defined TARGET (
     exit /b 1
 )
 set "MODE=claude"
-call :launch "!TARGET!" "auth !AUTH_ACTION! !MORE!"
+set "LAUNCH_ARGS=auth !AUTH_ACTION! !MORE!"
+call :launch "!TARGET!"
 exit /b !ERRORLEVEL!
 :auth_gpt
 if not exist "%CHATGPT_LIB%" goto :gpt_missing
@@ -217,7 +225,8 @@ exit /b 1
 :: ── ccc ^<number^> — quick-switch ────────────────────────────
 :quickswitch
 set "ACCT=%ARG1:-=%"
-call :launch_slot "!ACCT!" "!REST!"
+set "SLOT_ARGS=!REST!"
+call :launch_slot "!ACCT!"
 exit /b !ERRORLEVEL!
 
 :: ── ccc — interactive picker ────────────────────────────────
@@ -230,7 +239,8 @@ if not exist "%PICKER%" (
 for /f "delims=" %%i in ('node "%PICKER%"') do set "PICKED=%%i"
 if not defined PICKED exit /b 0
 
-call :launch_slot "!PICKED!" "%*"
+set "SLOT_ARGS=!ALL_ARGS!"
+call :launch_slot "!PICKED!"
 exit /b !ERRORLEVEL!
 
 :: ── Start an account ────────────────────────────────────────
@@ -240,11 +250,13 @@ exit /b !ERRORLEVEL!
 :: account when --gpt is among the arguments or `ccc gpt on` set it.
 :launch_slot
 set "LAUNCH_SLOT=%~1"
-set "SLOT_ARGS=%~2"
 if not defined LAUNCH_SLOT exit /b 1
-set "SLOT_CHECK=!LAUNCH_SLOT!"
+:: Digits only. The check starts from "_" so the variable is never left
+:: undefined as digits come out: cmd.exe expands a substitution on an
+:: undefined variable to the leftover text, which read as a bad number.
+set "SLOT_CHECK=_!LAUNCH_SLOT!"
 for %%n in (0 1 2 3 4 5 6 7 8 9) do set "SLOT_CHECK=!SLOT_CHECK:%%n=!"
-if defined SLOT_CHECK (
+if not "!SLOT_CHECK!"=="_" (
     echo   Error: invalid account number.
     exit /b 1
 )
@@ -267,9 +279,9 @@ if /i not "!MODE!"=="claude" (
     for /f "delims=" %%p in ('node "%PROFILES_LIB%" gpt-profile !LAUNCH_SLOT! ^|^| echo __CCC_PROFILE_ERROR__') do set "GPT_PROFILE=%%p"
     if not defined GPT_PROFILE goto :gpt_profile_error
     if not "!GPT_PROFILE!"=="default" (
-        set "PROFILE_CHECK=!GPT_PROFILE!"
+        set "PROFILE_CHECK=_!GPT_PROFILE!"
         for %%n in (0 1 2 3 4 5 6 7 8 9) do set "PROFILE_CHECK=!PROFILE_CHECK:%%n=!"
-        if defined PROFILE_CHECK goto :gpt_profile_error
+        if not "!PROFILE_CHECK!"=="_" goto :gpt_profile_error
     )
 )
 set "DEFAULT_PERMISSION=--dangerously-skip-permissions"
@@ -284,7 +296,8 @@ for %%a in (!SLOT_ARGS!) do (
     )
 )
 if defined DEFAULT_PERMISSION set "SLOT_ARGS=!DEFAULT_PERMISSION! !SLOT_ARGS!"
-call :launch "!TARGET!" "!SLOT_ARGS!"
+set "LAUNCH_ARGS=!SLOT_ARGS!"
+call :launch "!TARGET!"
 exit /b !ERRORLEVEL!
 :launch_mode_error
 echo   Error: could not resolve the account launch mode.
@@ -304,7 +317,6 @@ exit /b 1
 :: Comments stay out of the block below, where cmd.exe misreads them.
 :launch
 set "TARGET_DIR=%~1"
-set "LAUNCH_ARGS=%~2"
 
 if "%TARGET_DIR%"=="__DEFAULT__" (
     set "CLAUDE_CONFIG_DIR="
