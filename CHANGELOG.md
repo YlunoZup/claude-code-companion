@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, `ccc.bat` started no account at all: its account-number check
+  took each digit out of a copy of the number, and once the last one was gone
+  cmd.exe read the empty variable as leftover text, so every number was refused
+  as invalid. The same check on GPT identities had the same flaw. Arguments
+  containing quotes, such as `--append-system-prompt "..."`, were also cut at
+  their first quote on the way to Claude Code.
+
 - Numbered ChatGPT commands now select independent identities rather than silently
   using the first login. Each GPT slot has separate OAuth registration, tokens,
   models, usage, locks and router sessions; existing primary sign-ins stay put.
