@@ -7,6 +7,9 @@
 #        ccc help             - every command: list, add, login, logout, rename,
 #                               remove, repair, gpt
 #
+# Inside a Claude Code it started, /swap [n] carries the conversation over to
+# another account: ccc stays behind as Claude Code's parent and reopens it.
+#
 # Named "ccc", not "cc", because /usr/bin/cc is the C compiler on macOS.
 
 PROFILES_DIR="$HOME/.claude-profiles"
@@ -14,6 +17,7 @@ PICKER="$PROFILES_DIR/picker.mjs"
 PROFILES_LIB="$PROFILES_DIR/profiles.cjs"
 CHATGPT_LIB="$PROFILES_DIR/chatgpt.cjs"
 ROUTER="$PROFILES_DIR/router.cjs"
+ANSWER_COPY="$PROFILES_DIR/answer-copy.py"
 
 die() {
     printf '  %s\n' "$1" >&2
@@ -99,10 +103,11 @@ resolve_slot() {
     node "$PROFILES_LIB" resolve-account "${1#-}"
 }
 
-# Start an account. Plain Claude Code, unless the GPT models are wanted: the
-# ChatGPT account always, any other account when --gpt is among the arguments
-# or `ccc gpt on` set it. Those start through router.cjs, which stays running
-# beside Claude Code for as long as it does.
+# Start an account and wait for it, returning Claude Code's exit status. Plain
+# Claude Code, unless the GPT models are wanted: the ChatGPT account always, any
+# other account when --gpt is among the arguments or `ccc gpt on` set it. Those
+# start through router.cjs, which stays running beside Claude Code for as long
+# as it does.
 launch() {
     local slot="$1"
     shift
@@ -123,13 +128,104 @@ launch() {
     target=$(resolve_slot "$slot") || exit
     mode=$(node "$PROFILES_LIB" launch-mode "${slot#-}" "${want_gpt[@]}") || exit
     use_profile "$target"
+
+    # Under run_account, add /swap: its command file in the profile, and its
+    # hook through --settings for this launch only. Without either, the launch
+    # goes ahead as it is.
+    if [[ -n "$SWAP_DIR" ]]; then
+        local profile_dir="$target" with=()
+        [[ "$target" == "__DEFAULT__" ]] && profile_dir="$HOME/.claude"
+        while IFS= read -r -d '' arg; do
+            with+=("$arg")
+        done < <(node "$PROFILES_LIB" swap-settings "$SWAP_DIR/settings.json" "$profile_dir" -- "${args[@]}")
+        [[ ${#with[@]} -gt 0 ]] && args=("${with[@]}")
+    fi
+
+    # After a /swap onto another Claude login, Claude Code asks whether to copy
+    # the conversation over; answer-copy.py starts it and gives the answers.
+    local through=()
+    [[ -n "$ANSWER_NEXT" ]] && through=(python3 "$ANSWER_COPY" --)
+    ANSWER_NEXT=
+
     if [[ "$mode" == claude ]]; then
-        exec claude "${args[@]}"
+        unset CCC_GPT_PROFILE
+        "${through[@]}" claude "${args[@]}"
+        return
     fi
     require_gpt_runtime
-    exec node "$ROUTER" launch --mode "$mode" -- "${args[@]}"
+    local gpt_profile
+    gpt_profile=$(node "$PROFILES_LIB" gpt-profile "${slot#-}") || exit
+    [[ -n "$gpt_profile" ]] || die "Could not resolve the ChatGPT identity for account ${slot#-}."
+    "${through[@]}" node "$ROUTER" launch --mode "$mode" --profile "$gpt_profile" -- "${args[@]}"
 }
 
+# Whether this machine can answer Claude Code's copy questions for the person:
+# python3 and the relay are there, and CCC_SWAP_ANSWER=0 has not turned it off.
+can_answer_copy() {
+    [[ "${CCC_SWAP_ANSWER-1}" != 0 && -f "$ANSWER_COPY" ]] && command -v python3 >/dev/null 2>&1
+}
+
+# Start an account, then stay behind as Claude Code's parent rather than
+# handing the terminal over for good. /swap, inside Claude Code, leaves a
+# request in $CCC_SWAP_FILE and closes it; this then reopens the same
+# conversation on the account it named, or on one picked from the list, and
+# goes on waiting. With no request, Claude Code's own exit status is ccc's.
+SWAP_DIR=
+ANSWER_NEXT=
+run_account() {
+    local slot="${1#-}" status target arg kind
+    shift
+    local args=("$@") next=() answer=()
+
+    # A ccc started from inside Claude Code inherits the outer one's request
+    # file; a /swap in here must never move the conversation out there.
+    unset CCC_SWAP_FILE CCC_SUPERVISOR_PID CCC_SLOT
+    SWAP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ccc-swap.XXXXXX" 2>/dev/null) || SWAP_DIR=
+    if [[ -z "$SWAP_DIR" ]]; then
+        # Nowhere private to leave a request: start without /swap.
+        launch "$slot" "${args[@]}"
+        return
+    fi
+    trap 'rm -rf "$SWAP_DIR"' EXIT
+    export CCC_SWAP_FILE="$SWAP_DIR/request.json" CCC_SUPERVISOR_PID=$$
+
+    while :; do
+        rm -f "$CCC_SWAP_FILE"
+        export CCC_SLOT="$slot"
+        launch "$slot" "${args[@]}"
+        status=$?
+        [[ -f "$CCC_SWAP_FILE" ]] || return "$status"
+
+        target=$(node "$PROFILES_LIB" swap-target "$CCC_SWAP_FILE") || return "$status"
+        if [[ -z "$target" ]]; then
+            require_picker
+            target=$(node "$PICKER")
+            # Cancelled: back to the account it came from, so nothing is lost.
+            [[ -n "$target" ]] || target="$slot"
+        fi
+
+        # The first word says whether Claude Code will ask to copy the
+        # conversation over (copy, another Claude login) or not (same).
+        answer=()
+        can_answer_copy && answer=(--answer)
+        next=()
+        kind=
+        while IFS= read -r -d '' arg; do
+            if [[ -z "$kind" ]]; then kind="$arg"; else next+=("$arg"); fi
+        done < <(node "$PROFILES_LIB" swap-args "${answer[@]}" "$CCC_SWAP_FILE" "$slot" "$target" -- "${args[@]}")
+        [[ ${#next[@]} -gt 0 ]] || return "$status"
+        [[ "$kind" == copy && ${#answer[@]} -gt 0 ]] && ANSWER_NEXT=1
+        slot="$target"
+        args=("${next[@]}")
+    done
+}
+
+# Everything below runs from inside main, called from the last line. ccc now
+# stays running for as long as Claude Code does, and bash reads a script as it
+# goes, so an installer copying a new ccc over this file would otherwise feed
+# a waiting ccc the new file from the middle once Claude Code exits. Inside a
+# function, bash has read all of it before running any of it.
+main() {
 case "${1-}" in
     # ── ccc help ───────────────────────────────────────────────
     help | -h | --help)
@@ -215,7 +311,7 @@ case "${1-}" in
         MODE=$(node "$PROFILES_LIB" launch-mode "${SLOT#-}") || exit
         if [[ "$MODE" == gpt ]]; then
             require_gpt_runtime
-            exec node "$CHATGPT_LIB" "$ACTION" "$@"
+            exec node "$CHATGPT_LIB" "$ACTION" "${SLOT#-}" "$@"
         fi
         require_claude
         TARGET=$(resolve_slot "$SLOT") || exit
@@ -231,7 +327,11 @@ case "${1-}" in
         case "${1-}" in
             sync)
                 require_slot "gpt sync" "${2-}"
-                [[ "$#" -ne 2 ]] && die "Usage: ccc gpt sync <number>"
+                [[ "$#" -lt 2 || "$#" -gt 3 ]] && die "Usage: ccc gpt sync <source number> [target number]"
+                if [[ "$#" -eq 3 ]]; then
+                    require_slot "gpt sync target" "$3"
+                    exec node "$PROFILES_LIB" sync-gpt "${2#-}" "${3#-}"
+                fi
                 exec node "$PROFILES_LIB" sync-gpt "${2#-}"
                 ;;
             on | off)
@@ -249,7 +349,8 @@ if [[ "${1-}" =~ ^-?[0-9]+$ ]]; then
     shift
     require_runtime
     require_claude
-    launch "$ACCT" "$@"
+    run_account "$ACCT" "$@"
+    exit
 fi
 
 # ── ccc — interactive picker ──────────────────────────────────
@@ -263,4 +364,8 @@ if [[ -z "$SLOT" ]]; then
     exit 0
 fi
 
-launch "$SLOT" "$@"
+run_account "$SLOT" "$@"
+exit
+}
+
+main "$@"; exit

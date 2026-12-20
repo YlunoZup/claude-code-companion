@@ -158,11 +158,18 @@ function isGptReasoning(block) {
   return parseReasoning(block) !== null;
 }
 
+function stableJson(value) {
+  if (Array.isArray(value)) return value.map(stableJson);
+  if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stableJson(value[key])]));
+  return value;
+}
+
 // Claude Code's conversation as Responses input items, in order. Thinking from
 // a Claude model and Anthropic's own server-side tool blocks have no meaning to
 // another model and are left out.
-function toInput(messages, wireName) {
+function toInput(messages, wireName, additionalTools = new Map()) {
   const input = [];
+  const added = new Set();
   for (const message of messages || []) {
     if (!message || typeof message !== "object") continue;
     const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content || [];
@@ -184,7 +191,7 @@ function toInput(messages, wireName) {
             type: "function_call",
             call_id: block.id,
             name: wireName(block.name),
-            arguments: JSON.stringify(block.input === undefined ? {} : block.input),
+            arguments: JSON.stringify(stableJson(block.input === undefined ? {} : block.input)),
           });
         } else if (block.type === "thinking") {
           const reasoning = parseReasoning(block);
@@ -217,6 +224,14 @@ function toInput(messages, wireName) {
         flush();
         const result = toolResultParts(block.content);
         input.push({ type: "function_call_output", call_id: block.tool_use_id, output: result.text || "(no output)" });
+        const definitions = [];
+        for (const inner of Array.isArray(block.content) ? block.content : []) {
+          const name = inner && inner.type === "tool_reference" && inner.tool_name;
+          if (!name || added.has(name) || !additionalTools.has(name)) continue;
+          definitions.push(additionalTools.get(name));
+          added.add(name);
+        }
+        if (definitions.length) input.push({ type: "additional_tools", role: "developer", tools: sortTools(definitions) });
         media.push(...result.media);
       } else if (block.type === "text") {
         if (block.text) parts.push({ type: "input_text", text: block.text });
@@ -256,6 +271,11 @@ function loadedTools(messages) {
   return loaded;
 }
 
+function sortTools(tools) {
+  const key = (tool) => `${tool.type}:${tool.name || ""}`;
+  return tools.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+}
+
 function toTools(tools, wireName, { loaded = new Set() } = {}) {
   const out = [];
   let search = false;
@@ -277,9 +297,9 @@ function toTools(tools, wireName, { loaded = new Set() } = {}) {
     const parameters = tool.input_schema && typeof tool.input_schema === "object" ? { ...tool.input_schema } : { type: "object", properties: {} };
     delete parameters.$schema;
     if (!parameters.type) parameters.type = "object";
-    out.push({ type: "function", name: wireName(tool.name), description: tool.description || "", parameters, strict: false });
+    out.push({ type: "function", name: wireName(tool.name), description: tool.description || "", parameters: stableJson(parameters), strict: false });
   }
-  return out;
+  return sortTools(out);
 }
 
 function toToolChoice(choice, wireName, tools) {
@@ -310,7 +330,8 @@ function toInstructions(system, { model, displayName }) {
   const texts = blocks
     .filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.trim() && !BILLING_HEADER.test(b.text.trim()))
     .map((b) => b.text);
-  return [note, ...texts].join("\n\n");
+  const efficiency = "GPT routing efficiency: cache reuse is not guaranteed. Subject to security and project requirements, use bounded searches and relevant file ranges instead of large dumps or repeated investigations. For self-contained delegation, prefer a fresh agent with a concise brief over cloning the entire conversation when that context is unnecessary. Keep the requested reasoning effort, full main-session history, and available tools intact.";
+  return [note, ...texts, efficiency].join("\n\n");
 }
 
 // ── The request ──────────────────────────────────────────────
@@ -342,17 +363,27 @@ function cacheKeyFor(body) {
 function toResponsesRequest(body, opts) {
   const { model, displayName, efforts, omit = new Set() } = opts;
   const names = toolNamer(body.tools);
+  const loaded = loadedTools(body.messages);
+  const tools = toTools(body.tools, names.wire, { loaded });
+  // New definitions belong at their discovery point, not before the cached history.
+  const initialTools = omit.has("additional_tools") ? tools : toTools(body.tools, names.wire);
+  const initialNames = new Set(initialTools.filter((tool) => tool.type === "function").map((tool) => tool.name));
+  const additionalTools = new Map();
+  for (const tool of body.tools || []) {
+    if (!tool || !loaded.has(tool.name) || initialNames.has(names.wire(tool.name))) continue;
+    const definition = tools.find((t) => t.type === "function" && t.name === names.wire(tool.name));
+    if (definition) additionalTools.set(tool.name, definition);
+  }
   const request = {
     model,
     instructions: toInstructions(body.system, { model, displayName }),
-    input: toInput(body.messages, names.wire),
+    input: toInput(body.messages, names.wire, additionalTools),
     store: false,
     stream: true,
   };
 
-  const tools = toTools(body.tools, names.wire, { loaded: loadedTools(body.messages) });
+  if (initialTools.length) request.tools = initialTools;
   if (tools.length) {
-    request.tools = tools;
     const choice = toToolChoice(body.tool_choice, names.wire, body.tools);
     if (choice !== undefined) request.tool_choice = choice;
     if (body.tool_choice && body.tool_choice.disable_parallel_tool_use && !omit.has("parallel_tool_calls")) {
@@ -373,7 +404,7 @@ function toResponsesRequest(body, opts) {
 
   const format = body.output_config && body.output_config.format;
   if (format && format.type === "json_schema" && format.schema && !omit.has("text")) {
-    request.text = { format: { type: "json_schema", name: "output", schema: format.schema, strict: false } };
+    request.text = { format: { type: "json_schema", name: "output", schema: stableJson(format.schema), strict: false } };
   }
 
   const cacheKey = cacheKeyFor(body);
@@ -499,6 +530,13 @@ class StreamTranslator {
     this.message.stop_reason = stopReason;
     this.message.stop_sequence = stopSequence;
     this.message.usage = toUsage(usage);
+    const inputDetails = usage && usage.input_tokens_details;
+    const outputDetails = usage && usage.output_tokens_details;
+    this.usageDetails = {
+      cached_tokens_reported: Number.isFinite(inputDetails && inputDetails.cached_tokens),
+      cache_write_tokens_reported: Number.isFinite(inputDetails && inputDetails.cache_write_tokens),
+      reasoning_tokens: outputDetails && Number.isFinite(outputDetails.reasoning_tokens) ? outputDetails.reasoning_tokens : undefined,
+    };
     this.emit("message_delta", {
       type: "message_delta",
       delta: { stop_reason: stopReason, stop_sequence: stopSequence },

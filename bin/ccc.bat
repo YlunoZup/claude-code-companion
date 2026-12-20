@@ -152,8 +152,9 @@ if errorlevel 1 (
     exit /b 1
 )
 set "MODE="
-for /f "delims=" %%m in ('node "%PROFILES_LIB%" launch-mode !SLOT!') do set "MODE=%%m"
-if /i "!MODE!"=="gpt" goto :auth_gpt
+for /f "delims=" %%m in ('node "%PROFILES_LIB%" launch-mode !SLOT! ^|^| echo __CCC_MODE_ERROR__') do set "MODE=%%m"
+if not "!MODE!"=="claude" if not "!MODE!"=="gpt" if not "!MODE!"=="mixed" goto :launch_mode_error
+if "!MODE!"=="gpt" goto :auth_gpt
 for /f "delims=" %%d in ('node "%PROFILES_LIB%" resolve-account !SLOT!') do set "TARGET=%%d"
 if not defined TARGET (
     echo   Error: could not resolve account !SLOT!.
@@ -164,7 +165,7 @@ call :launch "!TARGET!" "auth !AUTH_ACTION! !MORE!"
 exit /b !ERRORLEVEL!
 :auth_gpt
 if not exist "%CHATGPT_LIB%" goto :gpt_missing
-node "%CHATGPT_LIB%" !AUTH_ACTION! !MORE!
+node "%CHATGPT_LIB%" !AUTH_ACTION! !SLOT! !MORE!
 exit /b !ERRORLEVEL!
 
 :: ── ccc gpt … — the GPT models, on your ChatGPT plan ────────
@@ -185,16 +186,21 @@ exit /b !ERRORLEVEL!
 :gpt_sync
 set "REST=!GPT_MORE!"
 call :take_slot
-if errorlevel 1 (
-    echo   Usage: ccc gpt sync ^<number^>
-    exit /b 1
-)
+if errorlevel 1 goto :gpt_sync_usage
+set "SYNC_SOURCE=!SLOT!"
+set "SYNC_TARGET="
 if defined MORE (
-    echo   Usage: ccc gpt sync ^<number^>
-    exit /b 1
+    set "REST=!MORE!"
+    call :take_slot
+    if errorlevel 1 goto :gpt_sync_usage
+    if defined MORE goto :gpt_sync_usage
+    set "SYNC_TARGET=!SLOT!"
 )
-node "%PROFILES_LIB%" sync-gpt !SLOT!
+node "%PROFILES_LIB%" sync-gpt !SYNC_SOURCE! !SYNC_TARGET!
 exit /b !ERRORLEVEL!
+:gpt_sync_usage
+echo   Usage: ccc gpt sync ^<source^> [target]
+exit /b 1
 :gpt_toggle
 set "REST=!GPT_MORE!"
 call :take_slot
@@ -235,6 +241,13 @@ exit /b !ERRORLEVEL!
 :launch_slot
 set "LAUNCH_SLOT=%~1"
 set "SLOT_ARGS=%~2"
+if not defined LAUNCH_SLOT exit /b 1
+set "SLOT_CHECK=!LAUNCH_SLOT!"
+for %%n in (0 1 2 3 4 5 6 7 8 9) do set "SLOT_CHECK=!SLOT_CHECK:%%n=!"
+if defined SLOT_CHECK (
+    echo   Error: invalid account number.
+    exit /b 1
+)
 set "WANT_GPT="
 if defined SLOT_ARGS echo " !SLOT_ARGS! " | findstr /i /c:" --gpt " >nul 2>nul && set "WANT_GPT=--gpt"
 if defined WANT_GPT set "SLOT_ARGS=!SLOT_ARGS:--gpt=!"
@@ -245,8 +258,20 @@ if not defined TARGET (
     exit /b 1
 )
 set "MODE="
-for /f "delims=" %%m in ('node "%PROFILES_LIB%" launch-mode !LAUNCH_SLOT! !WANT_GPT!') do set "MODE=%%m"
-if not defined MODE set "MODE=claude"
+for /f "delims=" %%m in ('node "%PROFILES_LIB%" launch-mode !LAUNCH_SLOT! !WANT_GPT! ^|^| echo __CCC_MODE_ERROR__') do set "MODE=%%m"
+if not "!MODE!"=="claude" if not "!MODE!"=="gpt" if not "!MODE!"=="mixed" goto :launch_mode_error
+set "GPT_PROFILE="
+:: Only the validated slot enters this child CMD command, never SLOT_ARGS.
+:: FOR /F hides exit codes; a failure marker makes even partial output invalid.
+if /i not "!MODE!"=="claude" (
+    for /f "delims=" %%p in ('node "%PROFILES_LIB%" gpt-profile !LAUNCH_SLOT! ^|^| echo __CCC_PROFILE_ERROR__') do set "GPT_PROFILE=%%p"
+    if not defined GPT_PROFILE goto :gpt_profile_error
+    if not "!GPT_PROFILE!"=="default" (
+        set "PROFILE_CHECK=!GPT_PROFILE!"
+        for %%n in (0 1 2 3 4 5 6 7 8 9) do set "PROFILE_CHECK=!PROFILE_CHECK:%%n=!"
+        if defined PROFILE_CHECK goto :gpt_profile_error
+    )
+)
 set "DEFAULT_PERMISSION=--dangerously-skip-permissions"
 set "SCAN_PERMISSION_OPTIONS=1"
 for %%a in (!SLOT_ARGS!) do (
@@ -261,6 +286,12 @@ for %%a in (!SLOT_ARGS!) do (
 if defined DEFAULT_PERMISSION set "SLOT_ARGS=!DEFAULT_PERMISSION! !SLOT_ARGS!"
 call :launch "!TARGET!" "!SLOT_ARGS!"
 exit /b !ERRORLEVEL!
+:launch_mode_error
+echo   Error: could not resolve the account launch mode.
+exit /b 1
+:gpt_profile_error
+echo   Error: could not resolve the GPT identity for account !LAUNCH_SLOT!.
+exit /b 1
 
 :: ── Launch claude with the right profile ────────────────────
 :: CLAUDE_CONFIG_DIR is set inside this setlocal scope and claude is called from
@@ -285,11 +316,12 @@ if "%TARGET_DIR%"=="__DEFAULT__" (
 )
 
 if /i not "!MODE!"=="claude" goto :launch_router
+set "CCC_GPT_PROFILE="
 call claude %LAUNCH_ARGS%
 exit /b %ERRORLEVEL%
 :launch_router
 if not exist "%ROUTER%" goto :gpt_missing
-node "%ROUTER%" launch --mode !MODE! -- %LAUNCH_ARGS%
+node "%ROUTER%" launch --mode !MODE! --profile !GPT_PROFILE! -- %LAUNCH_ARGS%
 exit /b %ERRORLEVEL%
 
 :: ── The account number a command acts on ───────────────────

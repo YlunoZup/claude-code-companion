@@ -260,7 +260,8 @@ describe("signing in", () => {
       const q = openai.log.find((e) => e.kind === "authorize").query;
       assert.equal(q.client_id, "oaiapp_test");
       assert.equal(q.agent_name_hint, undefined);
-      assert.equal(q.login_hint, "me@example.com");
+      assert.equal(q.login_hint, undefined, "a saved email must not pin the browser account selector");
+      assert.equal(q.id_token_hint, undefined);
     } finally {
       sb.cleanup();
     }
@@ -588,9 +589,9 @@ describe("ccc gpt", () => {
 
   // Run the CLI without blocking this process, which is also the stand-in
   // OpenAI the CLI talks to: spawnSync would leave nobody to answer it.
-  function cli(sb, args) {
+  function cli(sb, args, extraEnv = {}) {
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, [join(REPO_ROOT, "src", "chatgpt.cjs"), ...args], { env: { ...sb.env, CCC_CHATGPT_AUTH_URL: openai.base, CCC_OPENAI_API_URL: `${openai.base}/v1` } });
+      const child = spawn(process.execPath, [join(REPO_ROOT, "src", "chatgpt.cjs"), ...args], { env: { ...sb.env, CCC_CHATGPT_AUTH_URL: openai.base, CCC_OPENAI_API_URL: `${openai.base}/v1`, ...extraEnv } });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (c) => (stdout += c));
@@ -614,6 +615,67 @@ describe("ccc gpt", () => {
     }
   });
 
+  test("numeric CLI selectors and inherited context address only the chosen identity", async () => {
+    const sb = fresh();
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 6: { name: "Primary", provider: "chatgpt", configDir: "account6" }, 7: { name: "Loopsmiths", provider: "chatgpt", configDir: "account7", chatgptProfile: "7" } } });
+      await signIn(sb.home);
+      const original = readFileSync(chatgpt.paths(sb.home).auth, "utf8");
+      openai.idToken = claims => signJwt({ ...claims, sub: "second-user", email: "second@example.com" });
+      await signIn(sb.home, { profile: "7" });
+      const second = await cli(sb, ["status", "7", "--json"]);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(JSON.parse(second.stdout).email, "second@example.com");
+      const primary = await cli(sb, ["status", "6", "--json"], { CCC_GPT_PROFILE: "7" });
+      assert.equal(JSON.parse(primary.stdout).email, "me@example.com");
+      const inherited = await cli(sb, ["status", "--json"], { CCC_GPT_PROFILE: "7" });
+      assert.equal(JSON.parse(inherited.stdout).email, "second@example.com");
+      assert.equal((await cli(sb, ["models", "7", "--json"])).status, 0);
+      assert.equal(openai.log.findLast(e => e.kind === "models").auth, "Bearer access-2");
+      for (const args of [["login", "7", "6"], ["login", "unknown"], ["status", "8", "--json"]]) assert.equal((await cli(sb, args)).status, 1);
+      const signedOut = await cli(sb, ["logout", "7"]);
+      assert.equal(signedOut.status, 0, signedOut.stderr);
+      assert.equal(chatgpt.status({ home: sb.home, profile: "7" }).signedIn, false);
+      assert.equal(readFileSync(chatgpt.paths(sb.home).auth, "utf8"), original);
+    } finally { sb.cleanup(); }
+  });
+
+  test("login 7 registers that slot independently and never sends the primary email hint", async () => {
+    const sb = fresh();
+    let child;
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 6: { name: "Primary", provider: "chatgpt", configDir: "account6" }, 7: { name: "Loopsmiths", configDir: "account7" } } });
+      await signIn(sb.home);
+      const original = readFileSync(chatgpt.paths(sb.home).auth, "utf8");
+      openai.idToken = claims => signJwt({ ...claims, sub: "second-user", email: "second@example.com" });
+      child = spawn(process.execPath, [join(REPO_ROOT, "src/chatgpt.cjs"), "login", "7", "--no-browser"], { env: { ...sb.env, CCC_CHATGPT_AUTH_URL: openai.base, CCC_OPENAI_API_URL: `${openai.base}/v1` } });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", chunk => stdout += chunk);
+      child.stderr.on("data", chunk => stderr += chunk);
+      const closed = new Promise(resolve => child.once("close", resolve));
+      const deadline = Date.now() + 10000;
+      let link;
+      while (!link && Date.now() < deadline) {
+        link = stdout.split("\n").map(l => l.trim()).find(l => l.includes("/api/accounts/authorize?"));
+        if (!link) await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.ok(link, "slot login did not print an authorization link");
+      const q = new URL(link).searchParams;
+      assert.equal(q.get("client_id"), "dynamic_agent_client");
+      assert.equal(q.has("login_hint"), false);
+      assert.equal(q.has("id_token_hint"), false);
+      const redirect = await new Promise((resolve, reject) => http.get(link, res => { res.resume(); resolve(res.headers.location); }).on("error", reject));
+      await new Promise((resolve, reject) => http.get(redirect, res => { res.resume(); res.on("end", resolve); }).on("error", reject));
+      assert.equal(await closed, 0, stderr);
+      assert.match(stdout, /Account 7 runs Claude Code on GPT models/);
+      assert.equal(chatgpt.status({ home: sb.home, profile: "7" }).email, "second@example.com");
+      assert.equal(readFileSync(chatgpt.paths(sb.home).auth, "utf8"), original);
+      assert.equal(sb.readJson(sb.configPath).accounts["7"].chatgptProfile, "7");
+      assert.equal(sb.readJson(sb.configPath).accounts["7"].name, "Loopsmiths");
+    } finally { if (child && child.exitCode === null) child.kill("SIGTERM"); sb.cleanup(); }
+  });
+
   test("logout signed out is harmless", () => {
     const sb = fresh();
     try {
@@ -634,6 +696,76 @@ describe("ccc gpt", () => {
     } finally {
       sb.cleanup();
     }
+  });
+});
+
+describe("independent ChatGPT profiles", () => {
+  test("different profiles keep their registrations, tokens, models and logout isolated", async () => {
+    const sb = fresh();
+    try {
+      await signIn(sb.home);
+      const primary = chatgpt.paths(sb.home);
+      const primaryAuth = readFileSync(primary.auth, "utf8");
+      const primaryHost = readFileSync(primary.host, "utf8");
+      sb.writeJson(primary.models, { fetchedAt: Date.now(), models: [{ id: "gpt-primary" }] });
+      openai.idToken = claims => signJwt({ ...claims, sub: "second-user", email: "second@example.com" });
+      const second = await signIn(sb.home, { profile: "7" });
+      const p = chatgpt.paths(sb.home, "7");
+      const q = Object.fromEntries(new URL(second.link).searchParams);
+      assert.equal(q.client_id, "dynamic_agent_client");
+      assert.equal(q.login_hint, undefined);
+      assert.equal(q.id_token_hint, undefined);
+      assert.equal(q.ext_agent_host_id, JSON.parse(primaryHost).ext_agent_host_id);
+      assert.equal(chatgpt.status({ home: sb.home }).email, "me@example.com");
+      assert.equal(chatgpt.status({ home: sb.home, profile: "7" }).email, "second@example.com");
+      assert.equal(await chatgpt.getAccessToken({ home: sb.home }), "access-1");
+      assert.equal(await chatgpt.getAccessToken({ home: sb.home, profile: "7" }), "access-2");
+      const models = await chatgpt.listModels({ home: sb.home, profile: "7" });
+      assert.equal(models[0].id, "gpt-6.1-sol");
+      assert.equal(openai.log.findLast(e => e.kind === "models").auth, "Bearer access-2");
+      assert.deepEqual(await chatgpt.listModels({ home: sb.home }), [{ id: "gpt-primary" }]);
+      await chatgpt.getAccessToken({ home: sb.home, profile: "7", force: true });
+      assert.equal(readFileSync(primary.auth, "utf8"), primaryAuth);
+      const secondToken = JSON.parse(readFileSync(p.auth, "utf8")).refresh_token;
+      await chatgpt.logout({ home: sb.home, profile: "7" });
+      assert.equal(openai.log.findLast(e => e.kind === "revoke").form.token, secondToken);
+      assert.equal(chatgpt.status({ home: sb.home, profile: "7" }).signedIn, false);
+      assert.equal(chatgpt.status({ home: sb.home }).signedIn, true);
+      assert.equal(readFileSync(primary.auth, "utf8"), primaryAuth);
+      assert.equal(readFileSync(primary.host, "utf8"), primaryHost);
+      assert.ok(existsSync(primary.models));
+      assert.equal(existsSync(p.models), false);
+      if (!IS_WINDOWS) assert.equal(statSync(p.dir).mode & 0o777, 0o700);
+    } finally { sb.cleanup(); }
+  });
+
+  test("a declined replacement keeps both the saved registration and primary sign-in", async () => {
+    const sb = fresh();
+    try {
+      await signIn(sb.home);
+      await signIn(sb.home, { profile: "7" });
+      const primary = readFileSync(chatgpt.paths(sb.home).auth, "utf8");
+      const p = chatgpt.paths(sb.home, "7");
+      const auth = readFileSync(p.auth, "utf8");
+      const host = readFileSync(p.host, "utf8");
+      openai.authorizeError = "access_denied";
+      const result = await signIn(sb.home, { profile: "7", fresh: true });
+      assert.equal(result.result.code, "declined");
+      assert.equal(readFileSync(p.auth, "utf8"), auth);
+      assert.equal(readFileSync(p.host, "utf8"), host);
+      assert.equal(readFileSync(chatgpt.paths(sb.home).auth, "utf8"), primary);
+    } finally { sb.cleanup(); }
+  });
+
+  test("a missing or invalid independent identity never falls back to the primary", async () => {
+    const sb = fresh();
+    try {
+      await signIn(sb.home);
+      assert.equal(chatgpt.status({ home: sb.home, profile: "7" }).signedIn, false);
+      await assert.rejects(chatgpt.getAccessToken({ home: sb.home, profile: "7" }), e => e.code === "signed_out");
+      for (const profile of ["../default", "", "7/../", 7, null]) assert.throws(() => chatgpt.paths(sb.home, profile), /Invalid ChatGPT profile/);
+      assert.equal(chatgpt.status({ home: sb.home }).signedIn, true);
+    } finally { sb.cleanup(); }
   });
 });
 

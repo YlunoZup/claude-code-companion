@@ -55,10 +55,13 @@ class ChatGPTError extends Error {
 
 // ── Files ────────────────────────────────────────────────────
 
-function paths(home) {
-  const dir = path.join(home || os.homedir(), ".claude-profiles", "chatgpt");
+function paths(home, profile = "default") {
+  if (profile !== "default" && (typeof profile !== "string" || !/^[1-9][0-9]*$/.test(profile))) throw new ChatGPTError("profile", "Invalid ChatGPT profile selector");
+  const base = path.join(home || os.homedir(), ".claude-profiles", "chatgpt");
+  const dir = profile === "default" ? base : path.join(base, "accounts", profile);
   return {
     dir,
+    installationHost: path.join(base, "host.json"),
     host: path.join(dir, "host.json"),
     auth: path.join(dir, "auth.json"),
     lock: path.join(dir, "auth.lock"),
@@ -69,6 +72,10 @@ function paths(home) {
     sessions: path.join(dir, "sessions"),
     log: path.join(dir, "router.log"),
   };
+}
+
+function loginCommand(profile = "default") {
+  return profile === "default" ? "ccc gpt login" : `ccc gpt login ${profile}`;
 }
 
 function readJson(file) {
@@ -100,8 +107,17 @@ function writePrivate(file, value) {
 function hostState(p) {
   const existing = readJson(p.host);
   if (existing && typeof existing.ext_agent_host_id === "string") return existing;
-  const state = { ext_agent_host_id: `urn:uuid:${crypto.randomUUID()}`, client_id: null };
-  writePrivate(p.host, state);
+  const installation = p.host !== p.installationHost ? hostState({ ...p, host: p.installationHost }) : null;
+  const state = { ext_agent_host_id: installation ? installation.ext_agent_host_id : `urn:uuid:${crypto.randomUUID()}`, client_id: null };
+  fs.mkdirSync(path.dirname(p.host), { recursive: true, mode: 0o700 });
+  try {
+    fs.writeFileSync(p.host, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    const current = readJson(p.host);
+    if (!current || typeof current.ext_agent_host_id !== "string") throw new ChatGPTError("registration", "Could not read the ChatGPT registration metadata");
+    return current;
+  }
   return state;
 }
 
@@ -211,12 +227,12 @@ function planLabel(plan) {
 // ── Saved sign-in ────────────────────────────────────────────
 
 // What is known about the sign-in, without any secret in it.
-function status({ home } = {}) {
-  const p = paths(home);
+function status({ home, profile } = {}) {
+  const p = paths(home, profile);
   const auth = readJson(p.auth);
   const signedIn = Boolean(auth && auth.refresh_token);
   const account = (auth && auth.account) || {};
-  const limits = cachedPlanLimits({ home });
+  const limits = cachedPlanLimits({ home, profile });
   const plan = signedIn ? account.plan || (limits && limits.status === "ok" && limits.planType) || null : null;
   return {
     signedIn,
@@ -322,17 +338,17 @@ const TERMINAL_REFRESH_ERRORS = new Set([
 // A usable access token, refreshed first when it is close to running out.
 // force refreshes regardless, for when OpenAI has just turned the current one
 // down. Throws ChatGPTError "signed_out" when there is no usable sign-in.
-async function getAccessToken({ home, force = false } = {}) {
-  const p = paths(home);
+async function getAccessToken({ home, profile, force = false } = {}) {
+  const p = paths(home, profile);
   const first = readJson(p.auth);
-  if (!first || !first.refresh_token) throw new ChatGPTError("signed_out", "ChatGPT is not signed in. Run: ccc gpt login");
-  if (!first.plan_usage) throw new ChatGPTError("no_plan_usage", "ChatGPT plan usage was not approved for ccc. Run ccc gpt login and allow it.");
+  if (!first || !first.refresh_token) throw new ChatGPTError("signed_out", `ChatGPT is not signed in. Run: ${loginCommand(profile)}`);
+  if (!first.plan_usage) throw new ChatGPTError("no_plan_usage", `ChatGPT plan usage was not approved for ccc. Run ${loginCommand(profile)} and allow it.`);
   if (!force && first.access_token && first.expires_at - Date.now() > REFRESH_EARLY_MS) return first.access_token;
 
   return withLock(p, async () => {
     // Another process may have refreshed while this one waited.
     const auth = readJson(p.auth);
-    if (!auth || !auth.refresh_token) throw new ChatGPTError("signed_out", "ChatGPT is not signed in. Run: ccc gpt login");
+    if (!auth || !auth.refresh_token) throw new ChatGPTError("signed_out", `ChatGPT is not signed in. Run: ${loginCommand(profile)}`);
     const refreshedMeanwhile = auth.access_token !== first.access_token;
     if (auth.access_token && auth.expires_at - Date.now() > REFRESH_EARLY_MS && (!force || refreshedMeanwhile)) return auth.access_token;
 
@@ -350,7 +366,7 @@ async function getAccessToken({ home, force = false } = {}) {
     const code = String((error && typeof error === "object" ? error.code : error) || "");
     if (TERMINAL_REFRESH_ERRORS.has(code) || res.status === 401) {
       clearTokens(p);
-      throw new ChatGPTError("signed_out", "The ChatGPT sign-in has ended (it was revoked, expired or disconnected). Sign in again with: ccc gpt login");
+      throw new ChatGPTError("signed_out", `The ChatGPT sign-in has ended (it was revoked, expired or disconnected). Sign in again with: ${loginCommand(profile)}`);
     }
     throw new ChatGPTError("refresh_failed", `Could not refresh the ChatGPT sign-in (${code || `HTTP ${res.status}`}); will try again on the next request`);
   });
@@ -374,12 +390,12 @@ function normaliseModels(list) {
 
 // The models the signed-in account can use, from cache when it is recent.
 // Never throws: with no answer and no cache it gives an empty list.
-async function listModels({ home, maxAgeMs = MODELS_MAX_AGE_MS, timeoutMs = 8000 } = {}) {
-  const p = paths(home);
+async function listModels({ home, profile, maxAgeMs = MODELS_MAX_AGE_MS, timeoutMs = 8000 } = {}) {
+  const p = paths(home, profile);
   const cached = readJson(p.models);
   if (cached && Array.isArray(cached.models) && Date.now() - cached.fetchedAt < maxAgeMs) return cached.models;
   try {
-    const token = await getAccessToken({ home });
+    const token = await getAccessToken({ home, profile });
     const res = await request("GET", `${API_BASE}/models`, { headers: { authorization: `Bearer ${token}`, accept: "application/json" }, timeoutMs });
     if (res.status === 200) {
       const json = JSON.parse(res.body);
@@ -583,15 +599,15 @@ function askCodex({ command, args = ["app-server"], expectedEmail, timeoutMs = 1
   });
 }
 
-async function planLimits({ home, maxAgeMs = LIMITS_FRESH_MS, env = process.env, timeoutMs } = {}) {
-  const p = paths(home);
+async function planLimits({ home, profile, maxAgeMs = LIMITS_FRESH_MS, env = process.env, timeoutMs } = {}) {
+  const p = paths(home, profile);
   const account = usageAccount(readJson(p.auth));
   if (!account) return { status: "signed_out", error: "ccc needs an identifiable ChatGPT sign-in" };
-  const before = cachedPlanLimits({ home });
+  const before = cachedPlanLimits({ home, profile });
   if (before && Date.now() - (before.checkedAt ?? before.fetchedAt) < maxAgeMs) return before;
   try {
     return await withLock({ ...p, lock: p.limitsLock }, async () => {
-      const cached = cachedPlanLimits({ home });
+      const cached = cachedPlanLimits({ home, profile });
       if (cached && (cached.checkId !== (before && before.checkId) || Date.now() - (cached.checkedAt ?? cached.fetchedAt) < maxAgeMs)) return cached;
       const fresh = await askCodex({ command: findCodex({ env, home: home || os.homedir() }), expectedEmail: account.email, env, timeoutMs });
       const current = usageAccount(readJson(p.auth));
@@ -607,13 +623,13 @@ async function planLimits({ home, maxAgeMs = LIMITS_FRESH_MS, env = process.env,
       return bound;
     });
   } catch {
-    const current = cachedPlanLimits({ home });
+    const current = cachedPlanLimits({ home, profile });
     return current && current.status === "ok" ? { ...current, stale: true, refreshError: "the usage lookup did not finish" } : { status: "error", error: "the usage lookup did not finish" };
   }
 }
 
-function cachedPlanLimits({ home } = {}) {
-  const p = paths(home);
+function cachedPlanLimits({ home, profile } = {}) {
+  const p = paths(home, profile);
   const account = usageAccount(readJson(p.auth));
   const cached = readJson(p.limits);
   if (!account || !cached || cached.source !== "codex" || cached.accountKey !== account.key) return null;
@@ -621,17 +637,17 @@ function cachedPlanLimits({ home } = {}) {
   return cached;
 }
 
-function refreshPlanLimitsInBackground({ home = os.homedir(), env = process.env, now = Date.now(), spawnProcess = spawn } = {}) {
+function refreshPlanLimitsInBackground({ home = os.homedir(), profile = "default", env = process.env, now = Date.now(), spawnProcess = spawn } = {}) {
   if (env.CCC_NO_USAGE) return false;
-  const p = paths(home);
+  const p = paths(home, profile);
   if (!usageAccount(readJson(p.auth))) return false;
-  const cached = cachedPlanLimits({ home });
+  const cached = cachedPlanLimits({ home, profile });
   if (cached && now - (cached.checkedAt ?? cached.fetchedAt) < LIMITS_FRESH_MS) return false;
   try {
     if (now - fs.statSync(p.limitsLock).mtimeMs < LOCK_STALE_MS) return false;
   } catch {}
   const child = spawnProcess(process.execPath, [__filename, "status", "--json", "--refresh"], {
-    env: { ...env, HOME: home, USERPROFILE: home },
+    env: { ...env, HOME: home, USERPROFILE: home, CCC_GPT_PROFILE: profile },
     stdio: "ignore",
     detached: true,
     windowsHide: true,
@@ -693,15 +709,11 @@ const PAGE = (title, text) =>
 //   opts.say      where progress lines go
 //   opts.input    a stream to read a pasted redirect URL from, for a machine
 //                 whose browser cannot reach this one (over SSH, say)
-async function login({ home, fresh = false, browser = true, say = () => {}, input = null, timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
-  const p = paths(home);
+async function login({ home, profile, fresh = false, browser = true, say = () => {}, input = null, timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
+  const p = paths(home, profile);
   const host = hostState(p);
-  if (fresh && host.client_id) {
-    host.client_id = null;
-    writePrivate(p.host, host);
-  }
+  if (fresh) host.client_id = null;
   const doc = await discovery();
-  const previous = readJson(p.auth);
   const reusing = Boolean(host.client_id);
 
   const state = randomToken();
@@ -737,7 +749,7 @@ async function login({ home, fresh = false, browser = true, say = () => {}, inpu
     const code = params.get("code");
     if (!code) return { ok: false, code: "no_code", message: "OpenAI sent no authorization code." };
     const issued = params.get("client_id");
-    if (reusing && issued && issued !== host.client_id) return { ok: false, code: "client_mismatch", message: "OpenAI answered for a different registration. Start again with: ccc gpt login --new" };
+    if (reusing && issued && issued !== host.client_id) return { ok: false, code: "client_mismatch", message: `OpenAI answered for a different registration. Start again with: ${loginCommand(profile)} --new` };
     const clientId = reusing ? host.client_id : issued;
     if (!clientId) return { ok: false, code: "no_client", message: "OpenAI did not say which client it registered." };
     return { ok: true, code, clientId };
@@ -764,7 +776,6 @@ async function login({ home, fresh = false, browser = true, say = () => {}, inpu
     code_challenge: challengeFor(verifier),
   });
   if (!reusing) params.set("agent_name_hint", AGENT_NAME);
-  if (reusing && previous && previous.account && previous.account.email) params.set("login_hint", previous.account.email);
   const authorizeUrl = `${doc.authorization_endpoint}?${params}`;
 
   say("Continue with ChatGPT in your browser.");
@@ -793,7 +804,7 @@ async function login({ home, fresh = false, browser = true, say = () => {}, inpu
     });
   }
 
-  const timer = setTimeout(() => fail(new ChatGPTError("timeout", "The sign-in timed out. Run ccc gpt login to try again.")), timeoutMs);
+  const timer = setTimeout(() => fail(new ChatGPTError("timeout", `The sign-in timed out. Run ${loginCommand(profile)} to try again.`)), timeoutMs);
   let outcome;
   try {
     outcome = await done;
@@ -843,13 +854,13 @@ async function login({ home, fresh = false, browser = true, say = () => {}, inpu
     }
     return record;
   });
-  return { ...status({ home }), planUsage: saved.plan_usage, firstTime: !reusing };
+  return { ...status({ home, profile }), planUsage: saved.plan_usage, firstTime: !reusing };
 }
 
 // Revoke the sign-in at OpenAI and forget the tokens. Keeps the registration,
 // as OpenAI asks, so a later sign-in reuses it.
-async function logout({ home } = {}) {
-  const p = paths(home);
+async function logout({ home, profile } = {}) {
+  const p = paths(home, profile);
   const auth = readJson(p.auth);
   if (!auth || !auth.refresh_token) {
     return withLock(p, async () => {
@@ -878,16 +889,51 @@ async function logout({ home } = {}) {
 
 // ── CLI ──────────────────────────────────────────────────────
 
+function commandContext(command, args) {
+  const flags = { login: ["--new", "--no-browser"], logout: [], status: ["--json", "--refresh"], models: ["--json", "--cached"] }[command];
+  let key;
+  for (const arg of args) {
+    if (flags.includes(arg)) continue;
+    if (/^-?[1-9][0-9]*$/.test(arg) && key === undefined) key = arg.replace(/^-/, "");
+    else throw new ChatGPTError("usage", `Usage: ccc gpt ${command} [account number]${flags.length ? ` [${flags.join(" | ")}]` : ""}`);
+  }
+  const profiles = require("./profiles.cjs");
+  const p = profiles.paths();
+  const read = profiles.readConfig(p.config);
+  if (read.status !== "ok" && read.status !== "missing") throw new ChatGPTError("config", "Could not read the account configuration; no ChatGPT sign-in was changed");
+  const config = read.status === "ok" ? read.config : { accounts: {} };
+  if (key !== undefined) {
+    const entry = config.accounts[key];
+    if (!entry || typeof entry !== "object") throw new ChatGPTError("slot", `No configured account ${key}. Add it with ccc add first.`);
+    if (command === "login") {
+      const prepared = profiles.ensureGptAccount({ key });
+      if (prepared.status !== "ok") throw new ChatGPTError("config", `Could not prepare ChatGPT account ${key}`);
+      return { key, profile: prepared.converted ? key : profiles.gptProfileFor(config, key) };
+    }
+    if (!profiles.isGptAccount(entry)) throw new ChatGPTError("slot", `Account ${key} is not a ChatGPT profile. Use: ccc gpt login ${key}`);
+    return { key, profile: profiles.gptProfileFor(config, key) };
+  }
+  const entries = Object.entries(config.accounts).filter(([, entry]) => profiles.isGptAccount(entry));
+  const inherited = process.env.CCC_GPT_PROFILE;
+  if (inherited) {
+    paths(p.home, inherited);
+    const owner = entries.find(([slot]) => profiles.gptProfileFor(config, slot) === inherited);
+    if (command === "login" && !owner && (inherited !== "default" || entries.length)) throw new ChatGPTError("slot", "The current GPT identity has no configured slot. Specify an account number for login.");
+    return { key: owner && owner[0], profile: inherited };
+  }
+  return entries.length ? { key: entries[0][0], profile: profiles.gptProfileFor(config, entries[0][0]) } : { profile: "default" };
+}
+
 const HELP = `usage: ccc gpt <command>
 
-  login [--new]      sign in with ChatGPT (--new registers this machine afresh,
-                     e.g. to switch ChatGPT accounts)
-  logout             sign ChatGPT out and revoke ccc's access
-  status             show the sign-in and the GPT models it gives
-  models             list the GPT models, refreshed from OpenAI
+  login [n] [--new]  sign in to a chosen slot; --new replaces only that slot's
+                     user/workspace-bound registration to choose another account
+  logout [n]         sign the selected ChatGPT identity out and revoke its access
+  status [n]         show the selected sign-in and its GPT models
+  models [n]         list that identity's GPT models, refreshed from OpenAI
   on <n> | off <n>   always (or no longer) offer the GPT models in account n
-  sync <n>           copy account n's plugins and public MCP setup into the
-                     ChatGPT profile, preserving existing choices and logins
+  sync <n> [target]  copy account n's plugins and public MCP setup into a GPT
+                     slot (default: first), preserving existing choices and logins
 
 Requests to GPT models count against your ChatGPT plan.
 Manage how much ccc may use at ${USAGE_URL}`;
@@ -895,12 +941,19 @@ Manage how much ccc may use at ${USAGE_URL}`;
 async function main(argv, { out = (l) => process.stdout.write(l + "\n"), err = (l) => process.stderr.write(l + "\n") } = {}) {
   const [command, ...rest] = argv;
   const say = (line) => out(line ? `  ${line}` : "");
+  let context = { profile: "default" };
+  if (["login", "logout", "status", "models"].includes(command)) {
+    try { context = commandContext(command, rest); }
+    catch (e) { err(`  ${e.message}`); return 1; }
+  }
+  const { profile, key: slotKey } = context;
+  const signIn = slotKey ? `ccc gpt login ${slotKey}` : loginCommand(profile);
 
   switch (command) {
     case "login": {
       let result;
       try {
-        result = await login({ fresh: rest.includes("--new"), browser: !rest.includes("--no-browser"), say, input: process.stdin.isTTY ? process.stdin : null });
+        result = await login({ profile, fresh: rest.includes("--new"), browser: !rest.includes("--no-browser"), say, input: process.stdin.isTTY ? process.stdin : null });
       } catch (e) {
         err(`  ${e.message}`);
         return 1;
@@ -912,10 +965,14 @@ async function main(argv, { out = (l) => process.stdout.write(l + "\n"), err = (
       if (!result.planUsage) {
         say("");
         say("Plan usage was not allowed, so ccc cannot use GPT models with this sign-in.");
-        say("Run ccc gpt login again and allow ccc to use your ChatGPT plan.");
+        say(`Run ${signIn} again and allow ccc to use your ChatGPT plan.`);
         return 1;
       }
-      const slot = ensureSlot(result);
+      let slot;
+      try {
+        slot = ensureSlot(result, slotKey, profile);
+        if (slot.status !== "ok") throw new Error("Could not associate the saved sign-in with its account slot");
+      } catch (e) { err(`  Sign-in was saved, but ${e.message}`); return 1; }
       say("");
       say("You're using your ChatGPT plan");
       say("GPT requests from Claude Code now count against your ChatGPT plan.");
@@ -931,7 +988,7 @@ async function main(argv, { out = (l) => process.stdout.write(l + "\n"), err = (
     }
 
     case "logout": {
-      const result = await logout();
+      const result = await logout({ profile });
       if (result.newerSignInKept) say(`A newer ChatGPT sign-in was kept; ${result.revoked ? "the previous sign-in was revoked" : "OpenAI did not confirm revocation of the previous sign-in"}.`);
       else if (!result.wasSignedIn) say("ChatGPT was not signed in.");
       else if (result.revoked) say("Signed ChatGPT out and revoked ccc's access.");
@@ -943,21 +1000,21 @@ async function main(argv, { out = (l) => process.stdout.write(l + "\n"), err = (
     }
 
     case "status": {
-      if (rest.includes("--json") && rest.includes("--refresh")) await planLimits();
-      const s = status();
+      if (rest.includes("--json") && rest.includes("--refresh")) await planLimits({ profile });
+      const s = status({ profile });
       if (rest.includes("--json")) {
         out(JSON.stringify(s));
         return 0;
       }
       if (!s.signedIn) {
-        say("ChatGPT: not signed in. Run: ccc gpt login");
+        say(`ChatGPT: not signed in. Run: ${signIn}`);
         return 1;
       }
-      const limits = await planLimits({ maxAgeMs: 0 });
+      const limits = await planLimits({ profile, maxAgeMs: 0 });
       const now = Date.now();
-      const current = status();
+      const current = status({ profile });
       say(`ChatGPT: ${current.signedIn ? `signed in as ${current.email || "(unknown)"} · ${current.planLabel}` : "signed out during the usage lookup"}`);
-      say(s.planUsage ? `Plan usage: on — GPT requests count against your plan. Manage usage: ${USAGE_URL}` : "Plan usage: not allowed — run ccc gpt login and allow it");
+      say(s.planUsage ? `Plan usage: on — GPT requests count against your plan. Manage usage: ${USAGE_URL}` : `Plan usage: not allowed — run ${signIn} and allow it`);
       if (limits.status === "ok" && limits.windows.length) {
         const parts = limits.windows.map((w) => `${w.label} ${Math.round(w.left)}% left${w.resetsAt ? ` (resets ${formatReset(w.resetsAt, now)})` : ""}`);
         const age = limits.stale || now - limits.fetchedAt > LIMITS_FRESH_MS ? ` (cached, ${Math.max(1, Math.round((now - limits.fetchedAt) / 60000))} min ago)` : "";
@@ -966,19 +1023,19 @@ async function main(argv, { out = (l) => process.stdout.write(l + "\n"), err = (
       } else {
         say(`Usage left: ${limits.error || "Codex reported no usage windows"}; see ${USAGE_URL}`);
       }
-      const models = await listModels();
+      const models = await listModels({ profile });
       if (models.length) say(`Models: ${models.map((m) => `${m.name} (${m.id})`).join(", ")}`);
       return 0;
     }
 
     case "models": {
-      const models = await listModels({ maxAgeMs: rest.includes("--cached") ? Infinity : 0 });
+      const models = await listModels({ profile, maxAgeMs: rest.includes("--cached") ? Infinity : 0 });
       if (rest.includes("--json")) {
         out(JSON.stringify(models));
         return 0;
       }
       if (!models.length) {
-        say(status().signedIn ? "OpenAI listed no models for this sign-in." : "ChatGPT: not signed in. Run: ccc gpt login");
+        say(status({ profile }).signedIn ? "OpenAI listed no models for this sign-in." : `ChatGPT: not signed in. Run: ${signIn}`);
         return 1;
       }
       for (const m of models) say(`${m.id.padEnd(22)} ${m.name}${m.efforts.length ? `   effort: ${m.efforts.join(", ")}` : ""}`);
@@ -1000,13 +1057,15 @@ async function main(argv, { out = (l) => process.stdout.write(l + "\n"), err = (
 }
 
 // After a sign-in, make sure the picker has an entry that runs on GPT models.
-function ensureSlot(result) {
-  try {
-    const profiles = require("./profiles.cjs");
-    return profiles.ensureGptAccount({ name: result.planLabel });
-  } catch {
-    return null;
+function ensureSlot(result, key, profile) {
+  const profiles = require("./profiles.cjs");
+  if (key !== undefined) {
+    const read = profiles.readConfig(profiles.paths().config);
+    const entry = read.status === "ok" && read.config.accounts[key];
+    if (!profiles.isGptAccount(entry) || profiles.gptProfileFor(read.config, key) !== profile) throw new Error("the selected account slot changed during login; no other slot was overwritten");
+    return { status: "ok", key, name: entry.name || result.planLabel, created: false };
   }
+  return profiles.ensureGptAccount({ name: result.planLabel, profile });
 }
 
 module.exports = {

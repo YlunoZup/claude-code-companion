@@ -103,6 +103,18 @@ for f in chatgpt.cjs translate.cjs router.cjs; do
 done
 ok "Installed chatgpt.cjs, translate.cjs and router.cjs"
 
+# ── /swap: its list inside Claude Code, and the answers to Claude Code's
+# questions about copying a conversation to another account ──
+info "Installing /swap..."
+cp "$SCRIPT_DIR/src/answer-copy.py" "$PROFILES_DIR/answer-copy.py"
+rm -rf "$PROFILES_DIR/swap-mod"
+mkdir -p "$PROFILES_DIR/swap-mod"
+cp -R "$SCRIPT_DIR/mod/ccc-swap/." "$PROFILES_DIR/swap-mod/"
+ok "Installed answer-copy.py and the /swap mod -> $PROFILES_DIR/swap-mod"
+if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 was not found: /swap still works, but Claude Code's questions about copying a conversation to another account are yours to answer"
+fi
+
 # ── Copy config (if not exists) ──────────────────────────────
 if [[ ! -f "$PROFILES_DIR/config.json" ]]; then
     cp "$SCRIPT_DIR/config.example.json" "$PROFILES_DIR/config.json"

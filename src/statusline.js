@@ -196,10 +196,10 @@ function limitsLabel(limits, now = Date.now()) {
 // The GPT model ccc's router serves under this name — one the ChatGPT sign-in
 // last listed, or a name only OpenAI uses — as { window }, its context window
 // as the router sets it. null for any other model.
-function gptModel(id, { home = HOME } = {}) {
+function gptModel(id, { home = HOME, profile = "default" } = {}) {
   const bare = String(id || "").replace(/\[\d+m\]$/i, "");
   if (!bare) return null;
-  const cached = profiles.readJsonFile(join(home, ".claude-profiles", "chatgpt", "models.json"));
+  const cached = profiles.readJsonFile(chatgpt.paths(home, profile).models);
   const listed = cached.status === "ok" && Array.isArray(cached.value.models) ? cached.value.models.find((m) => m && m.id === bare) : undefined;
   if (!listed && !/^(gpt-|o\d|codex-)/i.test(bare)) return null;
   const stated = Number(listed && listed.contextWindow) || 272000;
@@ -214,8 +214,8 @@ function isGptModel(id, opts) {
 // nothing about it: say which plan pays, and how much of it is left as Codex
 // last reported it (ccc's router keeps that fresh while GPT models answer).
 // Figures older than the refresh interval are labeled as cached.
-function chatgptLabel({ home = HOME, now = Date.now() } = {}) {
-  const limits = chatgpt.cachedPlanLimits({ home });
+function chatgptLabel({ home = HOME, profile = "default", now = Date.now() } = {}) {
+  const limits = chatgpt.cachedPlanLimits({ home, profile });
   if (limits && limits.status === "account_mismatch") return `${DIM}Using ChatGPT plan · Codex account differs${RESET}`;
   const windows = limits && limits.status === "ok" ? limits.windows.filter((w) => w && Number.isFinite(w.left)) : [];
   if (windows.length === 0) return `${DIM}Using ChatGPT plan${RESET}`;
@@ -252,7 +252,7 @@ function renderSegments(segments) {
 
 // The whole line for one refresh, from the session JSON Claude Code pipes in
 // and the active profile directory.
-function render(session, configDir, { home = HOME, configPath = CONFIG_PATH, now = Date.now() } = {}) {
+function render(session, configDir, { home = HOME, profile = "default", configPath = CONFIG_PATH, now = Date.now() } = {}) {
   const data = session && typeof session === "object" ? session : {};
   const cwd = (data.workspace && data.workspace.current_dir) || "";
   const model = data.model && data.model.display_name;
@@ -264,9 +264,9 @@ function render(session, configDir, { home = HOME, configPath = CONFIG_PATH, now
   if (branch) segments.push({ text: BRANCH_MARK + branch, color: COLORS.git });
   if (dir) segments.push({ text: dir, color: COLORS.dir });
 
-  const gpt = gptModel(data.model && data.model.id, { home });
+  const gpt = gptModel(data.model && data.model.id, { home, profile });
   const context = contextLabel(data.context_window, gpt && gpt.window);
-  const limits = gpt ? chatgptLabel({ home, now }) : limitsLabel(data.rate_limits, now);
+  const limits = gpt ? chatgptLabel({ home, profile, now }) : limitsLabel(data.rate_limits, now);
   return renderSegments(segments) + (context ? "  " + context : "") + (limits ? "  " + limits : "");
 }
 
@@ -286,8 +286,9 @@ function main() {
     }
   }
 
-  process.stdout.write(render(session, process.env.CLAUDE_CONFIG_DIR) + "\n");
-  if (session && isGptModel(session.model && session.model.id)) chatgpt.refreshPlanLimitsInBackground();
+  const profile = process.env.CCC_GPT_PROFILE || "default";
+  process.stdout.write(render(session, process.env.CLAUDE_CONFIG_DIR, { profile }) + "\n");
+  if (session && isGptModel(session.model && session.model.id, { profile })) chatgpt.refreshPlanLimitsInBackground({ home: HOME, profile });
 }
 
 module.exports = {

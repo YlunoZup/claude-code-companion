@@ -4,7 +4,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeSandbox, IS_WINDOWS, REPO_ROOT } from "./helpers.test.mjs";
@@ -950,6 +950,30 @@ describe("ensureGptAccount", () => {
     }
   });
 
+  test("converts a selected slot without changing the primary or existing settings", () => {
+    const sb = makeSandbox();
+    try {
+      const primary = { name: "Primary", configDir: "account6", provider: "chatgpt" };
+      sb.writeJson(sb.configPath, { accounts: { 6: primary, 7: { name: "Loopsmiths", configDir: "account7" } } });
+      const settings = { permissions: { deny: ["Write"] }, statusLine: { type: "command", command: "custom-bar" } };
+      const file = join(sb.profilesDir, "account7", "settings.json");
+      sb.writeJson(file, settings);
+      const result = profiles.ensureGptAccount({ home: sb.home, key: "7" });
+      assert.equal(result.converted, true);
+      assert.equal(result.name, "Loopsmiths");
+      const config = sb.readJson(sb.configPath);
+      assert.deepEqual(config.accounts["6"], primary);
+      assert.deepEqual(config.accounts["7"], { name: "Loopsmiths", configDir: "account7", provider: "chatgpt", chatgptProfile: "7" });
+      assert.deepEqual(sb.readJson(file), settings);
+      assert.equal(profiles.gptProfileFor(config, "6"), "default");
+      assert.equal(profiles.gptProfileFor(config, "7"), "7");
+      assert.equal(profiles.gptProfileFor(config, "1"), "default");
+      assert.equal(profiles.ensureGptAccount({ home: sb.home, key: "9" }).status, "no-account");
+      config.accounts["7"].chatgptProfile = "../default";
+      assert.throws(() => profiles.gptProfileFor(config, "7"), /Invalid ChatGPT profile/);
+    } finally { sb.cleanup(); }
+  });
+
   test("is found again rather than added twice", () => {
     const sb = makeSandbox();
     try {
@@ -1295,6 +1319,483 @@ describe("the CLI's GPT commands", () => {
   test("help covers the GPT commands", () => {
     for (const cmd of ["ccc gpt login", "ccc <n> --gpt", "ccc gpt on <n>", "ccc gpt status", "ccc gpt logout"]) {
       assert.ok(profiles.HELP.includes(cmd), `help is missing ${cmd}`);
+    }
+  });
+});
+
+// ── /swap ────────────────────────────────────────────────────
+
+const SID = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9";
+
+function transcript(sb, entries) {
+  const file = join(sb.home, "session.jsonl");
+  writeFileSync(file, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  return file;
+}
+const answer = (effort, extra = {}) => ({ type: "assistant", isSidechain: false, effort, perTurnEffort: effort, message: { content: [{ type: "text", text: "ok" }] }, ...extra });
+const effortReply = (level) => ({ type: "user", isSidechain: false, message: { content: `<local-command-stdout>Set effort level to ${level} (this session only): …</local-command-stdout>` } });
+
+describe("sessionEffort", () => {
+  test("the effort of the last answer", () => {
+    const sb = makeSandbox();
+    try {
+      assert.equal(profiles.sessionEffort(transcript(sb, [answer("high"), answer("max")])), "max");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("an /effort change after the last answer wins; an answer after it wins again", () => {
+    const sb = makeSandbox();
+    try {
+      assert.equal(profiles.sessionEffort(transcript(sb, [answer("high"), effortReply("max")])), "max");
+      assert.equal(profiles.sessionEffort(transcript(sb, [effortReply("max"), answer("medium")])), "medium");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("text that only quotes the reply is not a reply, and a subagent's answers do not count", () => {
+    const sb = makeSandbox();
+    try {
+      const quoted = { type: "user", message: { content: [{ type: "tool_result", content: "<local-command-stdout>Set effort level to low" }] } };
+      const subagent = answer("low", { isSidechain: true });
+      assert.equal(profiles.sessionEffort(transcript(sb, [answer("xhigh"), quoted, subagent])), "xhigh");
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("nothing recognisable gives null, and so does a missing file", () => {
+    const sb = makeSandbox();
+    try {
+      assert.equal(profiles.sessionEffort(transcript(sb, [answer("turbo")])), null);
+      assert.equal(profiles.sessionEffort(transcript(sb, [{ type: "user", message: { content: "hi" } }])), null);
+      assert.equal(profiles.sessionEffort(join(sb.home, "nope.jsonl")), null);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("swapHook", () => {
+  // A process standing in for Claude Code: its parent is this test, which
+  // stands in for the ccc that started it.
+  function fakeClaude() {
+    return spawn("sleep", ["30"], { stdio: "ignore" });
+  }
+  function setup() {
+    const sb = makeSandbox();
+    sb.writeJson(sb.configPath, {
+      accounts: { 1: { name: "Personal", configDir: null }, 2: { name: "Work", configDir: "account2" }, 3: { name: "Client", configDir: "account3" } },
+    });
+    return sb;
+  }
+  const input = (prompt, extra = {}) => JSON.stringify({ session_id: SID, prompt, transcript_path: "/nonexistent.jsonl", ...extra });
+
+  test("anything that is not /swap goes through untouched", () => {
+    for (const prompt of ["hello", "/swapped", "/swap two", "please /swap 2", "/swap 2 now"]) {
+      assert.equal(profiles.swapHook(input(prompt), { env: {} }), null, prompt);
+    }
+    assert.equal(profiles.swapHook("not json", { env: {} }), null);
+    assert.equal(profiles.swapHook(JSON.stringify({ session_id: SID }), { env: {} }), null);
+  });
+
+  test("/swap <n> leaves a request with the conversation and its effort, then closes Claude Code", () => {
+    const sb = setup();
+    const claude = fakeClaude();
+    try {
+      const file = join(sb.root, "swap", "request.json");
+      const closed = [];
+      const env = { CCC_SWAP_FILE: file, CCC_SUPERVISOR_PID: String(process.pid), CCC_SLOT: "3", CLAUDE_PID: String(claude.pid) };
+      const t = transcript(sb, [answer("max")]);
+      const out = profiles.swapHook(input("/swap 2", { transcript_path: t }), { env, home: sb.home, close: (pid) => closed.push(pid) });
+
+      assert.equal(out.decision, "block");
+      assert.match(out.reason, /Swapping to Work/);
+      assert.deepEqual(closed, [String(claude.pid)]);
+      const request = sb.readJson(file);
+      assert.equal(request.session, SID);
+      assert.equal(request.slot, "2");
+      assert.equal(request.from, "3");
+      assert.equal(request.effort, "max");
+      assert.ok(Math.abs(Date.now() - request.at) < 60000);
+      assert.deepEqual(profiles.readSwapRequest(file), { session: SID, slot: "2", effort: "max" });
+    } finally {
+      claude.kill();
+      sb.cleanup();
+    }
+  });
+
+  test("/swap on its own asks for the list, and spacing or a leading dash does not matter", () => {
+    const sb = setup();
+    const claude = fakeClaude();
+    try {
+      const file = join(sb.root, "request.json");
+      const env = { CCC_SWAP_FILE: file, CCC_SUPERVISOR_PID: String(process.pid), CCC_SLOT: "3", CLAUDE_PID: String(claude.pid) };
+      const out = profiles.swapHook(input("  /swap  "), { env, home: sb.home, close: () => {} });
+      assert.match(out.reason, /pick the account/);
+      assert.equal(sb.readJson(file).slot, null);
+      profiles.swapHook(input("/swap -1"), { env, home: sb.home, close: () => {} });
+      assert.equal(sb.readJson(file).slot, "1");
+    } finally {
+      claude.kill();
+      sb.cleanup();
+    }
+  });
+
+  test("outside a ccc launch it says how to carry on, and leaves no request", () => {
+    const sb = setup();
+    try {
+      const out = profiles.swapHook(input("/swap 2"), { env: {}, home: sb.home, close: () => assert.fail("closed") });
+      assert.equal(out.decision, "block");
+      assert.match(out.reason, new RegExp(`ccc 2 --resume ${SID}`));
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("an account that does not exist, or the one it is on, is refused", () => {
+    const sb = setup();
+    const claude = fakeClaude();
+    try {
+      const file = join(sb.root, "request.json");
+      const env = { CCC_SWAP_FILE: file, CCC_SUPERVISOR_PID: String(process.pid), CCC_SLOT: "3", CLAUDE_PID: String(claude.pid) };
+      const never = () => assert.fail("closed");
+      assert.match(profiles.swapHook(input("/swap 9"), { env, home: sb.home, close: never }).reason, /no account 9/);
+      assert.match(profiles.swapHook(input("/swap 3"), { env, home: sb.home, close: never }).reason, /already on account 3/);
+      assert.equal(existsSync(file), false);
+    } finally {
+      claude.kill();
+      sb.cleanup();
+    }
+  });
+
+  test("a process that ccc did not start is never closed", () => {
+    const sb = setup();
+    try {
+      const file = join(sb.root, "request.json");
+      // Process 1 runs under nobody; it cannot be this launch's Claude Code.
+      const env = { CCC_SWAP_FILE: file, CCC_SUPERVISOR_PID: String(process.pid), CCC_SLOT: "3", CLAUDE_PID: "1" };
+      const out = profiles.swapHook(input("/swap 2"), { env, home: sb.home, close: () => assert.fail("closed") });
+      assert.match(out.reason, /could not find this Claude Code/);
+      assert.equal(existsSync(file), false);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("readSwapRequest", () => {
+  test("only a fresh, well-formed request counts", () => {
+    const sb = makeSandbox();
+    try {
+      const file = join(sb.home, "r.json");
+      const now = Date.now();
+      sb.writeJson(file, { session: SID, slot: "2", effort: "max", at: now });
+      assert.deepEqual(profiles.readSwapRequest(file, now), { session: SID, slot: "2", effort: "max" });
+      assert.equal(profiles.readSwapRequest(file, now + 10 * 60 * 1000), null, "stale");
+      sb.writeJson(file, { session: "not-a-session", slot: "2", at: now });
+      assert.equal(profiles.readSwapRequest(file, now), null);
+      sb.writeJson(file, { session: SID, slot: "two", at: now });
+      assert.equal(profiles.readSwapRequest(file, now), null);
+      sb.writeJson(file, { session: SID, slot: null, effort: "turbo", at: now });
+      assert.deepEqual(profiles.readSwapRequest(file, now), { session: SID, slot: null, effort: null });
+      assert.equal(profiles.readSwapRequest(join(sb.home, "none.json"), now), null);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("resumeArgs", () => {
+  const S = SID;
+  for (const [name, args, opts, expected] of [
+    ["nothing to keep", [], {}, ["--resume", S]],
+    ["-c and --continue", ["-c", "--continue"], {}, ["--resume", S]],
+    ["a --resume with its id", ["--resume", "abc", "--verbose"], {}, ["--verbose", "--resume", S]],
+    ["a bare -r", ["-r", "--verbose"], {}, ["--verbose", "--resume", S]],
+    ["--session-id, either form", ["--session-id", "x", "--session-id=y"], {}, ["--resume", S]],
+    ["--fork-session", ["--fork-session"], {}, ["--resume", S]],
+    ["the opening prompt", ["fix the bug"], {}, ["--resume", S]],
+    ["prompt text after --", ["--verbose", "--", "fix", "it"], {}, ["--verbose", "--resume", S]],
+    ["a value that looks like an option", ["--append-system-prompt", "-be brief"], {}, ["--append-system-prompt", "-be brief", "--resume", S]],
+    ["every directory --add-dir takes", ["--add-dir", "a", "b", "--verbose"], {}, ["--add-dir", "a", "b", "--verbose", "--resume", S]],
+    ["an optional value", ["-w", "feature", "--debug"], {}, ["-w", "feature", "--debug", "--resume", S]],
+    ["--settings and = forms", ["--settings=x.json", "--model=sonnet"], { model: "opus" }, ["--settings=x.json", "--model=sonnet", "--resume", S]],
+    ["the conversation's effort over the launch's", ["--effort", "high"], { effort: "max" }, ["--resume", S, "--effort", "max"]],
+    ["the launch's effort when the conversation's is unknown", ["--effort", "high"], {}, ["--effort", "high", "--resume", S]],
+    ["the model, unless one was given", [], { model: "opus[1m]" }, ["--resume", S, "--model", "opus[1m]"]],
+    ["a model given at launch", ["--model", "sonnet"], { model: "opus[1m]" }, ["--model", "sonnet", "--resume", S]],
+  ]) {
+    test(name, () => {
+      assert.deepEqual(profiles.resumeArgs(args, { session: S, ...opts }), expected);
+    });
+  }
+});
+
+describe("swapPlan", () => {
+  test("carries the model of the account it leaves to a Claude account, not to a GPT one", () => {
+    const sb = makeSandbox();
+    try {
+      sb.writeJson(sb.configPath, {
+        accounts: { 2: { name: "Work", configDir: "account2" }, 3: { name: "Client", configDir: "account3" }, 6: { name: "ChatGPT", configDir: "account6", provider: "chatgpt" } },
+      });
+      sb.writeJson(join(sb.profilesDir, "account3", "settings.json"), { model: "opus[1m]" });
+      const request = { session: SID, slot: "2", effort: "max" };
+      const toClaude = profiles.swapPlan({ home: sb.home, request, from: "3", to: "2", args: [] });
+      assert.deepEqual(toClaude.args, ["--resume", SID, "--effort", "max", "--model", "opus[1m]"]);
+      assert.equal(toClaude.line, "Client -> Work: reopening this conversation");
+      const toGpt = profiles.swapPlan({ home: sb.home, request, from: "3", to: "6", args: [] });
+      assert.deepEqual(toGpt.args, ["--resume", SID, "--effort", "max"]);
+      const noModel = profiles.swapPlan({ home: sb.home, request, from: "2", to: "3", args: [] });
+      assert.deepEqual(noModel.args, ["--resume", SID, "--effort", "max"]);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("swapSettingsArgs", () => {
+  test("with no --settings of the user's, the file holds just the hook", () => {
+    const sb = makeSandbox();
+    try {
+      const file = join(sb.root, "swap", "settings.json");
+      const args = profiles.swapSettingsArgs(["--verbose"], file, sb.profilesDir);
+      assert.deepEqual(args, ["--settings", file, "--verbose"]);
+      const settings = sb.readJson(file);
+      assert.deepEqual(Object.keys(settings), ["hooks"]);
+      assert.equal(settings.hooks.UserPromptSubmit[0].hooks[0].command, profiles.swapHookCommand(sb.profilesDir));
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("the user's own --settings, inline or a file, is merged and their hooks run first", () => {
+    const sb = makeSandbox();
+    try {
+      const theirs = join(sb.home, "mine.json");
+      sb.writeJson(theirs, { theme: "light", hooks: { Stop: [{ hooks: [] }], UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo 1" }] }] } });
+      for (const form of [["--settings", theirs], [`--settings=${theirs}`], ["--settings", readFileSync(theirs, "utf8")]]) {
+        const file = join(sb.root, "s.json");
+        const args = profiles.swapSettingsArgs([...form, "--", "keep", "--this"], file, sb.profilesDir);
+        assert.deepEqual(args, ["--settings", file, "--", "keep", "--this"]);
+        const settings = sb.readJson(file);
+        assert.equal(settings.theme, "light");
+        assert.deepEqual(settings.hooks.Stop, [{ hooks: [] }]);
+        assert.equal(settings.hooks.UserPromptSubmit[0].hooks[0].command, "echo 1");
+        assert.match(settings.hooks.UserPromptSubmit[1].hooks[0].command, /swap-hook/);
+      }
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("a --settings that cannot be read is refused rather than dropped", () => {
+    const sb = makeSandbox();
+    try {
+      const file = join(sb.root, "s.json");
+      assert.throws(() => profiles.swapSettingsArgs(["--settings", "{nope"], file, sb.profilesDir));
+      assert.throws(() => profiles.swapSettingsArgs(["--settings", join(sb.home, "missing.json")], file, sb.profilesDir));
+      assert.throws(() => profiles.swapSettingsArgs(["--settings", '{"hooks": []}'], file, sb.profilesDir));
+      assert.throws(() => profiles.swapSettingsArgs(["--settings"], file, sb.profilesDir));
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("retireSwapCommand", () => {
+  test("takes out the /swap command file an earlier ccc wrote, and leaves anyone else's", () => {
+    const sb = makeSandbox();
+    try {
+      const dir = join(sb.profilesDir, "account2");
+      const file = join(dir, "commands", "swap.md");
+      assert.equal(profiles.retireSwapCommand(dir), "absent");
+      mkdirSync(join(dir, "commands"), { recursive: true });
+      writeFileSync(file, profiles.SWAP_COMMAND);
+      assert.equal(profiles.retireSwapCommand(dir), "removed");
+      assert.equal(existsSync(file), false);
+      writeFileSync(file, "my own swap command");
+      assert.equal(profiles.retireSwapCommand(dir), "custom");
+      assert.equal(readFileSync(file, "utf8"), "my own swap command");
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("findTranscript", () => {
+  test("finds a conversation by its id, in the profile's own history first, then the shared one", () => {
+    const sb = makeSandbox();
+    try {
+      const shared = join(sb.claudeDir, "projects", "-Users-me-proj", `${SID}.jsonl`);
+      sb.writeJson(shared, {});
+      assert.equal(profiles.findTranscript(SID, { home: sb.home, configDir: join(sb.profilesDir, "account2") }), shared);
+      const own = join(sb.profilesDir, "account2", "projects", "-Users-me-proj", `${SID}.jsonl`);
+      sb.writeJson(own, {});
+      assert.equal(profiles.findTranscript(SID, { home: sb.home, configDir: join(sb.profilesDir, "account2") }), own);
+      assert.equal(profiles.findTranscript("0b1c2d3e-0000-4617-8293-a4b5c6d7e8f9", { home: sb.home }), null);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("the CLI's /swap commands for the mod", { skip: IS_WINDOWS && "the Windows launcher does not offer /swap" }, () => {
+  test("swap-request asks for the swap and closes the Claude Code that ran it", async () => {
+    const sb = makeSandbox();
+    const claude = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 2: { name: "Work", configDir: "account2" }, 3: { name: "Client", configDir: "account3" } } });
+      sb.writeJson(join(sb.claudeDir, "projects", "-p", `${SID}.jsonl`), {});
+      writeFileSync(join(sb.claudeDir, "projects", "-p", `${SID}.jsonl`), JSON.stringify(answer("high")) + "\n");
+      const file = join(sb.root, "request.json");
+      const gone = new Promise((resolve) => claude.on("exit", (code, signal) => resolve(signal)));
+      const r = sb.node("src/profiles.cjs", ["swap-request", "2", SID], {
+        CCC_SWAP_FILE: file,
+        CCC_SUPERVISOR_PID: String(process.pid),
+        CCC_SLOT: "3",
+        CLAUDE_PID: String(claude.pid),
+        CLAUDE_CONFIG_DIR: "",
+      });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /Swapping to Work/);
+      const request = sb.readJson(file);
+      assert.equal(request.slot, "2");
+      assert.equal(request.effort, "high");
+      assert.equal(await gone, "SIGTERM", "the Claude Code stand-in was asked to close");
+    } finally {
+      claude.kill();
+      sb.cleanup();
+    }
+  });
+
+  test("swap-request outside a ccc launch says how to carry on, and closes nothing", () => {
+    const sb = makeSandbox();
+    try {
+      const r = sb.node("src/profiles.cjs", ["swap-request", "2", SID], { CCC_SWAP_FILE: "", CCC_SUPERVISOR_PID: "" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, new RegExp(`ccc 2 --resume ${SID}`));
+      assert.equal(sb.node("src/profiles.cjs", ["swap-request", "two", SID]).status, 1);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("the hook stands aside for the mod once it has said it is loaded", () => {
+    const sb = makeSandbox();
+    try {
+      const input = JSON.stringify({ session_id: SID, prompt: "/swap 2" });
+      const r = sb.node("src/profiles.cjs", ["swap-hook"], { CCC_SWAP_MOD: "1" }, input);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "");
+      const without = sb.node("src/profiles.cjs", ["swap-hook"], {}, input);
+      assert.equal(JSON.parse(without.stdout).decision, "block");
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("swapSettingsArgs and the mod", () => {
+  test("loads the mod with --plugin-dir once it is installed", () => {
+    const sb = makeSandbox();
+    try {
+      const file = join(sb.root, "s.json");
+      assert.deepEqual(profiles.swapSettingsArgs(["-c"], file, sb.profilesDir), ["--settings", file, "-c"]);
+      sb.writeJson(join(sb.profilesDir, "swap-mod", ".claude-plugin", "plugin.json"), { name: "ccc-swap" });
+      assert.deepEqual(profiles.swapSettingsArgs(["-c"], file, sb.profilesDir), [
+        "--settings", file, "--plugin-dir", join(sb.profilesDir, "swap-mod"), "-c",
+      ]);
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("the /swap hook command", { skip: IS_WINDOWS && "the Windows launcher does not offer /swap" }, () => {
+  test("lets other prompts through without starting node, and hands /swap to profiles.cjs", () => {
+    const sb = makeSandbox();
+    try {
+      assert.equal(sb.install().status, 0);
+      const command = profiles.swapHookCommand(sb.profilesDir);
+      const run = (prompt, env = {}) =>
+        spawnSync("/bin/sh", ["-c", command], {
+          input: JSON.stringify({ session_id: SID, prompt }),
+          env: { ...sb.env, ...env },
+          encoding: "utf8",
+        });
+
+      // No node on PATH: a prompt that is not /swap must still pass cleanly.
+      const plain = run("hello", { PATH: "/usr/bin:/bin" });
+      assert.equal(plain.status, 0);
+      assert.equal(plain.stdout, "");
+
+      const swap = run("/swap 2");
+      assert.equal(swap.status, 0, swap.stderr);
+      const out = JSON.parse(swap.stdout);
+      assert.equal(out.decision, "block");
+      assert.match(out.reason, new RegExp(`ccc 2 --resume ${SID}`));
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("quotes a profiles path with a space in it", () => {
+    const command = profiles.swapHookCommand("/Users/John Smith/.claude-profiles");
+    assert.match(command, /node "\/Users\/John Smith\/\.claude-profiles\/profiles\.cjs" swap-hook/);
+  });
+});
+
+describe("swapPlan, on Claude Code's question about whose conversation it is", () => {
+  function setup(uuid2, uuid3) {
+    const sb = makeSandbox();
+    sb.writeJson(sb.configPath, { accounts: { 2: { name: "Work", configDir: "account2" }, 3: { name: "Client", configDir: "account3" } } });
+    sb.writeJson(join(sb.profilesDir, "account2", ".claude.json"), { oauthAccount: { accountUuid: uuid2, emailAddress: "work@example.com" } });
+    sb.writeJson(join(sb.profilesDir, "account3", ".claude.json"), { oauthAccount: { accountUuid: uuid3, emailAddress: "client@example.com" } });
+    return sb;
+  }
+  const request = { session: SID, slot: "2", effort: null };
+
+  test("moving to another Claude account says which answer carries on", () => {
+    const sb = setup("uuid-2", "uuid-3");
+    try {
+      const plan = profiles.swapPlan({ home: sb.home, request, from: "3", to: "2", args: [] });
+      assert.equal(plan.hint, 'Claude Code will ask whether to copy the conversation to this account: choose "Copy to work@example.com and continue", then Continue.');
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("when ccc will answer, it says so instead, and flags the move as a copy", () => {
+    const sb = setup("uuid-2", "uuid-3");
+    try {
+      const plan = profiles.swapPlan({ home: sb.home, request, from: "3", to: "2", args: [], answer: true });
+      assert.equal(plan.hint, "Claude Code asks to copy the conversation to work@example.com: ccc answers for you.");
+      assert.equal(plan.copy, true);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("two slots on one Claude login are not asked, so nothing is said", () => {
+    const sb = setup("same", "same");
+    try {
+      assert.equal(profiles.swapPlan({ home: sb.home, request, from: "3", to: "2", args: [] }).hint, null);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  test("going back to the account it came from is not a move", () => {
+    const sb = setup("uuid-2", "uuid-3");
+    try {
+      const plan = profiles.swapPlan({ home: sb.home, request, from: "3", to: "3", args: [] });
+      assert.equal(plan.hint, null);
+      assert.equal(plan.line, "Client: reopening this conversation");
+    } finally {
+      sb.cleanup();
     }
   });
 });

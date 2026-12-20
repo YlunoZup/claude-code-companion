@@ -454,6 +454,99 @@ describe("GPT models", () => {
   });
 });
 
+describe("independent ChatGPT profiles", () => {
+  function seed(sb, profile, email, left, contextWindow) {
+    seedChatgptUsage(sb, {
+      status: "ok", planType: "pro", fetchedAt: Date.now(),
+      windows: [{ label: "week", minutes: 10080, used: 100 - left, left }],
+    }, { profile, email });
+    const dir = profile === "default" ? join(sb.profilesDir, "chatgpt") : join(sb.profilesDir, "chatgpt", "accounts", profile);
+    sb.writeJson(join(dir, "models.json"), {
+      fetchedAt: Date.now(),
+      models: [{ id: "gpt-shared", contextWindow }, { id: `private-${profile}`, contextWindow }],
+    });
+  }
+
+  function configure(sb) {
+    sb.writeJson(sb.configPath, { accounts: {
+      6: { name: "Primary", configDir: "account6", provider: "chatgpt" },
+      7: { name: "Loopsmiths", configDir: "account7", provider: "chatgpt", chatgptProfile: "7" },
+    } });
+    seed(sb, "default", "primary@example.com", 91, 200000);
+    seed(sb, "7", "loops@example.com", 34, 400000);
+  }
+
+  const gptSession = (sb, id = "gpt-shared") => session(sb.home, {
+    model: { id, display_name: "GPT shared" },
+    context_window: { used_percentage: 10, context_window_size: 1000000, current_usage: { input_tokens: 100000 } },
+    rate_limits: { five_hour: { used_percentage: 1 } },
+  });
+
+  test("pure helpers default to the primary profile, never an inherited environment profile", () => {
+    const sb = makeSandbox();
+    const previous = process.env.CCC_GPT_PROFILE;
+    try {
+      configure(sb);
+      process.env.CCC_GPT_PROFILE = "7";
+      const opts = { home: sb.home, configPath: sb.configPath };
+      assert.equal(statusline.gptModel("gpt-shared", opts).window, 200000);
+      assert.equal(statusline.gptModel("gpt-shared", { ...opts, profile: "7" }).window, 400000);
+      assert.equal(statusline.gptModel("private-7", opts), null);
+      assert.equal(statusline.gptModel("private-default", { ...opts, profile: "7" }), null);
+      assert.equal(stripAnsi(statusline.chatgptLabel(opts)), "ChatGPT · Codex week 91% left");
+      assert.equal(stripAnsi(statusline.chatgptLabel({ ...opts, profile: "7" })), "ChatGPT · Codex week 34% left");
+      const primary = stripAnsi(statusline.render(gptSession(sb), join(sb.profilesDir, "account6"), opts));
+      const independent = stripAnsi(statusline.render(gptSession(sb), join(sb.profilesDir, "account7"), { ...opts, profile: "7" }));
+      assert.match(primary, /Primary.*ctx 100k\/200k \(50%\).*91% left/);
+      assert.doesNotMatch(primary, /400k|34% left|99% left/);
+      assert.match(independent, /Loopsmiths.*ctx 100k\/400k \(25%\).*34% left/);
+      assert.doesNotMatch(independent, /200k|91% left|99% left/);
+      const claude = session(sb.home, { model: { id: "claude-opus-5-5", display_name: "Opus" }, rate_limits: { five_hour: { used_percentage: 23 } } });
+      assert.equal(statusline.render(claude, undefined, opts), statusline.render(claude, undefined, { ...opts, profile: "7" }));
+    } finally {
+      if (previous === undefined) delete process.env.CCC_GPT_PROFILE;
+      else process.env.CCC_GPT_PROFILE = previous;
+      sb.cleanup();
+    }
+  });
+
+  test("an unseeded independent profile cannot fall back to the primary catalog or usage", () => {
+    const sb = makeSandbox();
+    try {
+      seed(sb, "default", "primary@example.com", 91, 200000);
+      const opts = { home: sb.home, profile: "7" };
+      assert.equal(statusline.gptModel("private-default", opts), null);
+      assert.equal(statusline.gptModel("gpt-shared", opts).window, 272000);
+      assert.equal(stripAnsi(statusline.chatgptLabel(opts)), "Using ChatGPT plan");
+    } finally { sb.cleanup(); }
+  });
+
+  for (const profile of ["default", "7"]) {
+    test(`main renders and refreshes only the ${profile} profile`, () => {
+      const sb = makeSandbox();
+      try {
+        configure(sb);
+        // Intercept refresh before main runs: no detached worker or real Codex,
+        // while verifying that nonstandard catalog IDs use this profile too.
+        const code = `
+          const chatgpt = require(${JSON.stringify(join(REPO_ROOT, "src", "chatgpt.cjs"))});
+          chatgpt.refreshPlanLimitsInBackground = (opts) => process.stdout.write("refresh=" + JSON.stringify(opts));
+          require(${JSON.stringify(join(REPO_ROOT, "src", "statusline.js"))}).main();
+        `;
+        const r = spawnSync(process.execPath, ["-e", code], {
+          env: { ...sb.env, CCC_GPT_PROFILE: profile === "default" ? "" : profile, CLAUDE_CONFIG_DIR: join(sb.profilesDir, profile === "default" ? "account6" : "account7") },
+          input: JSON.stringify(gptSession(sb, `private-${profile}`)), encoding: "utf8", cwd: sb.home, timeout: 30000,
+        });
+        assert.equal(r.status, 0, r.stderr);
+        const [line, refresh] = r.stdout.split("\n");
+        assert.match(stripAnsi(line), profile === "default" ? /ctx 100k\/200k \(50%\).*91% left/ : /ctx 100k\/400k \(25%\).*34% left/);
+        assert.doesNotMatch(stripAnsi(line), profile === "default" ? /34% left/ : /91% left/);
+        assert.equal(refresh, `refresh=${JSON.stringify({ home: sb.home, profile })}`);
+      } finally { sb.cleanup(); }
+    });
+  }
+});
+
 describe("the ChatGPT plan's usage", () => {
   const limits = (sb, fetchedAt, windows) =>
     seedChatgptUsage(sb, { status: "ok", planType: "pro", windows, fetchedAt });

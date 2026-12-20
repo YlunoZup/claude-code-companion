@@ -357,6 +357,406 @@ function ensureSharedProjects(profileDir, claudeDir, platform) {
   return ensureLink(path.join(profileDir, "projects"), target, platform);
 }
 
+// ── /swap: another account, the same conversation ────────────
+//
+// `/swap [n]`, typed inside Claude Code, carries the conversation over to
+// another account without quitting by hand. It is caught by a UserPromptSubmit
+// hook, which runs before anything is sent to the model, so it works on an
+// account that has hit its limit. The hook leaves a request in a file that only
+// this launch of ccc knows about, and asks Claude Code to close. ccc stays
+// behind as Claude Code's parent for exactly this: it starts the chosen
+// account with `--resume <the conversation> --effort <its level>`, and goes on
+// waiting. Every account already shares one session history, so the
+// conversation is there to resume.
+
+const SWAP_MARKER = "ccc:swap";
+const SWAP_PROMPT = /^\/swap(?:\s+-?([0-9]+))?\s*$/;
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+// Claude Code closes a second or two after the hook asks. A request older than
+// this is one whose close never came, and must not move a later, ordinary quit.
+const SWAP_REQUEST_TTL_MS = 2 * 60 * 1000;
+
+// The command file only puts /swap in the menu: the hook stops the prompt before
+// this text is ever sent. The model reads it only when the hook did not run.
+const SWAP_COMMAND = `---
+description: Carry this conversation over to another ccc account (no number: pick from the list)
+argument-hint: [account number]
+disable-model-invocation: true
+---
+ccc's /swap hook did not run, so nothing was swapped. Tell the user, in one sentence, that /swap works only in a Claude Code that ccc started, so they should quit this one and start it again with ccc. Do nothing else.
+
+<!-- ${SWAP_MARKER}: written by ccc, which keeps this file up to date. -->
+`;
+
+// Every prompt passes through this hook, and starting node takes long enough to
+// notice, so the shell lets anything that is not /swap straight through. POSIX
+// only: the Windows launcher does not wire /swap.
+function swapHookCommand(profilesDir) {
+  const lib = path.join(profilesDir, "profiles.cjs");
+  return (
+    `input=$(cat); case "$input" in *'"prompt":"/swap'*|*'"prompt": "/swap'*) ` +
+    `printf '%s' "$input" | node ${quoteForShell(lib, "posix")} swap-hook ;; esac`
+  );
+}
+
+// An earlier ccc put /swap in each profile's command menu as
+// <profile>/commands/swap.md. The mod in ~/.claude-profiles/swap-mod registers
+// /swap itself now, and two would compete, so the file ccc wrote is taken out
+// again. A swap.md that ccc did not write is the user's own, and stays.
+// Returns one of: removed | absent | custom | unreadable.
+function retireSwapCommand(profileDir) {
+  const file = path.join(profileDir, "commands", "swap.md");
+  let current;
+  try {
+    current = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return err.code === "ENOENT" ? "absent" : "unreadable";
+  }
+  if (!current.includes(SWAP_MARKER)) return "custom";
+  fs.unlinkSync(file);
+  return "removed";
+}
+
+// Where a conversation's transcript is, by its id: the profile's own history
+// first, then the shared one every profile links to.
+function findTranscript(session, { home, configDir = process.env.CLAUDE_CONFIG_DIR } = {}) {
+  const roots = [...(configDir ? [path.join(configDir, "projects")] : []), path.join(paths(home).claude, "projects")];
+  for (const root of roots) {
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const dir of dirs) {
+      const file = path.join(root, dir, `${session}.jsonl`);
+      if (fs.existsSync(file)) return file;
+    }
+  }
+  return null;
+}
+
+// The /swap hook, for one launch. It goes in through --settings, not into the
+// profile's settings.json, so it exists only in a Claude Code that ccc started
+// and is waiting behind — the one place /swap can work — and nothing of it
+// stays in the profile. Claude Code takes a single --settings, so one the user
+// passed is merged in, the way the router merges its own.
+//
+// Writes the merged settings to `file` and returns the arguments to start
+// Claude Code with. Throws when the user's --settings cannot be read.
+function swapSettingsArgs(args, file, profilesDir, modDir = path.join(profilesDir, "swap-mod")) {
+  let theirs = null;
+  const rest = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      rest.push(...args.slice(i));
+      break;
+    }
+    if (arg === "--settings") {
+      if (i + 1 === args.length) throw new Error("--settings needs a JSON object or file");
+      theirs = args[++i];
+      continue;
+    }
+    if (arg.startsWith("--settings=")) {
+      theirs = arg.slice("--settings=".length);
+      continue;
+    }
+    rest.push(arg);
+  }
+
+  let settings = {};
+  if (theirs !== null) {
+    const literal = theirs.trim();
+    let text;
+    try {
+      text = literal.startsWith("{") ? literal : fs.readFileSync(theirs, "utf8");
+      settings = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+    } catch {
+      throw new Error("could not read --settings as a JSON object or a JSON file");
+    }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+      throw new Error("--settings is not a JSON object");
+    }
+  }
+  const hooks = settings.hooks === undefined ? {} : settings.hooks;
+  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) throw new Error("--settings has a hooks value ccc cannot add to");
+  const before = hooks.UserPromptSubmit === undefined ? [] : hooks.UserPromptSubmit;
+  if (!Array.isArray(before)) throw new Error("--settings has a UserPromptSubmit value ccc cannot add to");
+
+  const merged = {
+    ...settings,
+    hooks: {
+      ...hooks,
+      UserPromptSubmit: [...before, { hooks: [{ type: "command", command: swapHookCommand(profilesDir), timeout: 30 }] }],
+    },
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+  // The mod draws /swap's list inside Claude Code; the hook above is what
+  // still catches /swap where a Claude Code cannot load it.
+  const mod = modDir && fs.existsSync(path.join(modDir, ".claude-plugin", "plugin.json")) ? ["--plugin-dir", modDir] : [];
+  return ["--settings", file, ...mod, ...rest];
+}
+
+// The effort the conversation is running at. /effort lasts for the session only
+// and is saved nowhere else, so it is read back from the transcript: the later
+// of the last "Set effort level to ..." that /effort replied with and the effort
+// the last answer was given at. Text that only quotes the reply, as a tool
+// result can, is not a reply, and a subagent's answers do not count.
+function sessionEffort(transcriptPath) {
+  let text;
+  try {
+    text = fs.readFileSync(transcriptPath, "utf8");
+  } catch {
+    return null;
+  }
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    const reply = line.includes("<local-command-stdout>Set effort level to ");
+    if (!reply && !line.includes('"type":"assistant"')) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || entry.isSidechain) continue;
+    if (entry.type === "user" && entry.message && typeof entry.message.content === "string") {
+      const set = /^<local-command-stdout>Set effort level to ([a-z]+)/.exec(entry.message.content);
+      if (set) return EFFORT_LEVELS.includes(set[1]) ? set[1] : null;
+    }
+    if (entry.type === "assistant" && typeof entry.effort === "string") {
+      return EFFORT_LEVELS.includes(entry.effort) ? entry.effort : null;
+    }
+  }
+  return null;
+}
+
+// Whether process `pid` runs under process `ancestor`. The hook closes only the
+// Claude Code that this launch of ccc started, never whatever CLAUDE_PID names.
+function descendsFrom(pid, ancestor) {
+  let current = Number(pid);
+  for (let hop = 0; hop < 8 && current > 1; hop++) {
+    let parent;
+    try {
+      parent = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(current)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
+    } catch {
+      return false;
+    }
+    if (!Number.isInteger(parent) || parent <= 0) return false;
+    if (parent === Number(ancestor)) return true;
+    current = parent;
+  }
+  return false;
+}
+
+// Ask Claude Code to close once the hook has answered, so it shows the reason
+// first. SIGTERM is how Claude Code is asked to quit cleanly: it saves nothing
+// it has not already saved, puts the terminal back and exits.
+function closeLater(pid) {
+  const { spawn } = require("child_process");
+  spawn("/bin/sh", ["-c", 'sleep 0.3; kill -TERM "$1" 2>/dev/null', "ccc-swap", String(pid)], {
+    detached: true,
+    stdio: "ignore",
+  }).unref();
+}
+
+// The UserPromptSubmit hook. Returns what to print, or null to let the prompt
+// through untouched: anything that is not /swap goes on to the model as usual.
+function swapHook(inputText, { env = process.env, home, close = closeLater } = {}) {
+  let input;
+  try {
+    input = JSON.parse(inputText);
+  } catch {
+    return null;
+  }
+  if (!input || typeof input !== "object" || typeof input.prompt !== "string") return null;
+  const match = SWAP_PROMPT.exec(input.prompt.trim());
+  if (!match) return null;
+
+  const block = (reason) => ({ decision: "block", reason });
+  const target = match[1] ? String(Number(match[1])) : null;
+  const session = typeof input.session_id === "string" && SESSION_ID.test(input.session_id) ? input.session_id : null;
+  if (!session) return block("Claude Code did not say which conversation this is, so nothing was swapped.");
+
+  const resumeBy = `ccc ${target || "<n>"} --resume ${session}`;
+  if (!env.CCC_SWAP_FILE || !/^[1-9][0-9]*$/.test(env.CCC_SUPERVISOR_PID || "")) {
+    return block(`/swap needs a Claude Code that ccc started, and this one was not (or ccc was older then). Quit it (Ctrl+C twice) and run:  ${resumeBy}`);
+  }
+
+  const p = paths(home);
+  const read = readConfig(p.config);
+  if (read.status !== "ok" && read.status !== "missing") return block(`ccc cannot read ${p.config}, so nothing was swapped.`);
+  const config = read.status === "missing" ? defaultConfig() : read.config;
+  const from = /^[0-9]+$/.test(env.CCC_SLOT || "") ? env.CCC_SLOT : null;
+
+  if (target !== null && !Object.prototype.hasOwnProperty.call(config.accounts, target)) {
+    return block(`There is no account ${target}. Type /swap on its own to pick from the list.`);
+  }
+  if (target !== null && target === from) return block(`This conversation is already on account ${target}.`);
+
+  const pid = /^[1-9][0-9]*$/.test(env.CLAUDE_PID || "") ? env.CLAUDE_PID : null;
+  if (!pid || !descendsFrom(pid, env.CCC_SUPERVISOR_PID)) {
+    return block(`ccc could not find this Claude Code to close it. Quit it (Ctrl+C twice) and run:  ${resumeBy}`);
+  }
+
+  const effort = typeof input.transcript_path === "string" ? sessionEffort(input.transcript_path) : null;
+  writeJsonAtomic(env.CCC_SWAP_FILE, { session, slot: target, from, effort, at: Date.now() });
+  close(pid);
+
+  const entry = target !== null ? config.accounts[target] : null;
+  const name = entry && typeof entry === "object" && entry.name ? entry.name : target !== null ? `Account ${target}` : null;
+  return block(name ? `Swapping to ${name}. This conversation reopens there in a moment.` : "Swapping: pick the account to carry on in.");
+}
+
+// The request /swap left, if it is still good; null otherwise.
+function readSwapRequest(file, now = Date.now()) {
+  const read = readJsonFile(file);
+  if (read.status !== "ok") return null;
+  const r = read.value;
+  if (typeof r.session !== "string" || !SESSION_ID.test(r.session)) return null;
+  if (typeof r.at !== "number" || now - r.at > SWAP_REQUEST_TTL_MS || r.at - now > 60 * 1000) return null;
+  if (r.slot !== null && r.slot !== undefined && !/^[0-9]+$/.test(String(r.slot))) return null;
+  return {
+    session: r.session,
+    slot: r.slot === null || r.slot === undefined ? null : String(r.slot),
+    effort: EFFORT_LEVELS.includes(r.effort) ? r.effort : null,
+  };
+}
+
+// Options that take a value, so the word after them is that value and not a
+// prompt. From `claude --help`, Claude Code 2.1.
+const VALUE_OPTIONS = new Set([
+  "--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file", "--effort", "--environment",
+  "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd", "--model", "-n", "--name",
+  "--output-format", "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url",
+  "--remote-control-session-name-prefix", "--setting-sources", "--settings", "--system-prompt",
+  "--system-prompt-snapshot",
+]);
+const OPTIONAL_VALUE_OPTIONS = new Set(["-d", "--debug", "-w", "--worktree", "--cloud", "--prompt-suggestions", "--remote-control"]);
+const LIST_OPTIONS = new Set([
+  "--add-dir", "--betas", "--file", "--mcp-config", "--tools",
+  "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+]);
+// Which conversation to open: replaced by --resume <the one being carried over>.
+const SESSION_FLAGS = new Set(["-c", "--continue", "--fork-session"]);
+const SESSION_OPTIONS = new Set(["-r", "--resume", "--from-pr", "--teleport"]);
+
+// The arguments that reopen the conversation: the ones ccc was started with,
+// less whatever chose a conversation or carried the opening prompt — it was
+// sent once already — plus --resume, the conversation's effort, and the model
+// the account it came from runs on, unless the arguments name one themselves.
+function resumeArgs(args, { session, effort = null, model = null }) {
+  const out = [];
+  let hasModel = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break; // everything after it is prompt text
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const inline = eq > 0;
+    const name = inline ? arg.slice(0, eq) : arg;
+    const valueFollows = () => !inline && i + 1 < args.length && !args[i + 1].startsWith("-");
+
+    if (SESSION_FLAGS.has(name)) continue;
+    if (SESSION_OPTIONS.has(name)) {
+      if (valueFollows()) i++;
+      continue;
+    }
+    if (name === "--session-id") {
+      if (!inline) i++;
+      continue;
+    }
+    if (name === "--effort" && effort) {
+      if (!inline) i++;
+      continue;
+    }
+    if (name === "--model") hasModel = true;
+
+    if (VALUE_OPTIONS.has(name)) {
+      out.push(arg);
+      if (!inline && i + 1 < args.length) out.push(args[++i]);
+    } else if (OPTIONAL_VALUE_OPTIONS.has(name)) {
+      out.push(arg);
+      if (valueFollows()) out.push(args[++i]);
+    } else if (LIST_OPTIONS.has(name)) {
+      out.push(arg);
+      while (!inline && i + 1 < args.length && !args[i + 1].startsWith("-")) out.push(args[++i]);
+    } else if (arg.startsWith("-")) {
+      out.push(arg);
+    }
+    // Any other word is the opening prompt, which is in the conversation already.
+  }
+  out.push("--resume", session);
+  if (effort) out.push("--effort", effort);
+  if (model && !hasModel) out.push("--model", model);
+  return out;
+}
+
+// Which Claude account a profile is signed into, from Claude Code's own record
+// of it: never its credentials. Nulls when there is no record.
+function signedInAccount(configDir, home) {
+  const p = paths(home);
+  const identity = readJsonFile(configDir ? path.join(p.profiles, configDir, ".claude.json") : path.join(p.home, ".claude.json"));
+  const account = identity.status === "ok" && identity.value.oauthAccount ? identity.value.oauthAccount : {};
+  return { accountUuid: account.accountUuid || null, email: account.emailAddress || null };
+}
+
+// What to start next, for the launcher: the target's arguments, a line saying
+// what is happening, and what to expect. The model comes from the account the
+// conversation is leaving — the 1M-token context of an `opus[1m]` is part of the
+// conversation too — when the target runs plain Claude models; a target on the
+// GPT models keeps its own.
+//
+// Claude Code records which Claude account a conversation belongs to, and before
+// one continues under another it asks, every time, twice: whether to copy it
+// to this account, then to confirm that its history, including the files
+// Claude read, will be shared with it. A guard against moving, say, a work
+// conversation to a personal account unawares. That choice is the user's, so
+// ccc leaves the questions alone and only says which answers carry on.
+function swapPlan({ home, request, from, to, args, answer = false }) {
+  const p = paths(home);
+  const read = readConfig(p.config);
+  const config = read.status === "ok" ? read.config : defaultConfig();
+  let model = null;
+  if (from !== null && from !== undefined) {
+    const source = resolveAccount(config, from, p.profiles);
+    const saved = savedModel(path.join(source.kind === "default" ? p.claude : source.dir, "settings.json"));
+    if (saved && launchMode(config, to, { home }).mode === "claude" && !require("./chatgpt.cjs").isGptModelId(saved, gptModels(home))) {
+      model = saved;
+    }
+  }
+  const nameOf = (key) => {
+    const entry = config.accounts[String(key)];
+    return entry && typeof entry === "object" && entry.name ? entry.name : `Account ${key}`;
+  };
+  const moving = from !== null && from !== undefined && String(from) !== String(to);
+  const line = moving ? `${nameOf(from)} -> ${nameOf(to)}: reopening this conversation` : `${nameOf(to)}: reopening this conversation`;
+
+  // copy: the conversation moves to another Claude login, so Claude Code asks.
+  let copy = false;
+  let hint = null;
+  if (moving) {
+    const loginOf = (key) => {
+      const r = resolveAccount(config, key, p.profiles);
+      return signedInAccount(r.kind === "default" ? null : r.dirName, home);
+    };
+    const before = loginOf(from);
+    const after = loginOf(to);
+    if (!(before.accountUuid && before.accountUuid === after.accountUuid)) {
+      copy = true;
+      const account = after.email || "this account";
+      hint = answer
+        ? `Claude Code asks to copy the conversation to ${account}: ccc answers for you.`
+        : `Claude Code will ask whether to copy the conversation to this account: choose "Copy to ${account} and continue", then Continue.`;
+    }
+  }
+  return { args: resumeArgs(args, { session: request.session, effort: request.effort, model }), line, hint, copy };
+}
+
 // ── Credentials ──────────────────────────────────────────────
 
 // On macOS, Claude Code stores OAuth credentials in the login Keychain under a
@@ -464,21 +864,49 @@ function isGptAccount(entry) {
   return Boolean(entry && typeof entry === "object" && entry.provider === "chatgpt");
 }
 
+function gptProfileFor(config, key) {
+  const entries = Object.entries((config && config.accounts) || {});
+  const selected = entries.find(([slot, entry]) => slot === String(key) && isGptAccount(entry)) || entries.find(([, entry]) => isGptAccount(entry));
+  if (!selected) return "default";
+  const [slot, entry] = selected;
+  const legacy = entries.find(([, entry]) => isGptAccount(entry) && !Object.hasOwn(entry, "chatgptProfile"));
+  const profile = Object.hasOwn(entry, "chatgptProfile") ? entry.chatgptProfile : slot === (legacy && legacy[0]) ? "default" : slot;
+  if (profile !== "default" && (typeof profile !== "string" || !/^[1-9][0-9]*$/.test(profile))) throw new Error("Invalid ChatGPT profile selector in config.json");
+  return profile;
+}
+
 // The slot of the ChatGPT account, adding one when there is none. Called after a
 // ChatGPT sign-in, so that signing in is all it takes to get the entry.
-function ensureGptAccount({ home, name = "ChatGPT", platform } = {}) {
+function ensureGptAccount({ home, name = "ChatGPT", key, profile, platform } = {}) {
   const p = paths(home);
   const read = readConfig(p.config);
   if (read.status === "unreadable" || read.status === "invalid") return { status: read.status, error: read.error };
   const config = read.status === "missing" ? defaultConfig() : read.config;
 
-  const existing = Object.entries(config.accounts).find(([, entry]) => isGptAccount(entry));
+  if (key !== undefined) {
+    key = String(key);
+    const entry = config.accounts[key];
+    if (!/^[1-9][0-9]*$/.test(key) || !entry || typeof entry !== "object") return { status: "no-account" };
+    if (isGptAccount(entry)) {
+      gptProfileFor(config, key);
+      return { status: "ok", key, name: entry.name || name, created: false };
+    }
+    config.accounts[key] = { ...entry, provider: "chatgpt", chatgptProfile: key };
+    writeJsonAtomic(p.config, config);
+    const dir = entry.configDir ? path.join(p.profiles, entry.configDir) : p.claude;
+    fs.mkdirSync(dir, { recursive: true });
+    ensureStatusLine(path.join(dir, "settings.json"), p.profiles, platform);
+    ensureSharedProjects(dir, p.claude, platform);
+    return { status: "ok", key, name: entry.name || name, created: false, converted: true, dir };
+  }
+
+  const existing = Object.entries(config.accounts).find(([slot, entry]) => isGptAccount(entry) && (profile === undefined || gptProfileFor(config, slot) === profile));
   if (existing) return { status: "ok", key: existing[0], name: existing[1].name || name, created: false };
 
-  const key = String(nextAccountNumber(config));
+  key = String(nextAccountNumber(config));
   const dirName = `account${key}`;
   const dir = path.join(p.profiles, dirName);
-  config.accounts[key] = { name, configDir: dirName, provider: "chatgpt" };
+  config.accounts[key] = { name, configDir: dirName, provider: "chatgpt", ...(profile && profile !== "default" ? { chatgptProfile: profile } : {}) };
   writeJsonAtomic(p.config, config);
   fs.mkdirSync(dir, { recursive: true });
   applyStatusLine(path.join(dir, "settings.json"), p.profiles, platform);
@@ -486,13 +914,13 @@ function ensureGptAccount({ home, name = "ChatGPT", platform } = {}) {
   return { status: "ok", key, name, created: true, dir };
 }
 
-function syncGptWorkflow({ home, sourceKey, platform } = {}) {
+function syncGptWorkflow({ home, sourceKey, targetKey, platform } = {}) {
   const p = paths(home);
   const read = readConfig(p.config);
   if (read.status !== "ok") return { status: read.status, error: read.error };
   const source = read.config.accounts[String(sourceKey)];
   if (!source || isGptAccount(source)) return { status: "bad-source" };
-  const target = Object.entries(read.config.accounts).find(([, entry]) => isGptAccount(entry));
+  const target = Object.entries(read.config.accounts).find(([key, entry]) => isGptAccount(entry) && (targetKey === undefined || key === String(targetKey)));
   if (!target) return { status: "no-gpt" };
   const sourceDir = source.configDir ? path.join(p.profiles, source.configDir) : p.claude;
   const targetDir = target[1].configDir ? path.join(p.profiles, target[1].configDir) : p.claude;
@@ -640,13 +1068,13 @@ function launchMode(config, key, { home, wantGpt = false } = {}) {
   const resolved = resolveAccount(config, key, p.profiles);
   const dir = resolved.kind === "default" ? p.claude : resolved.dir;
   const model = savedModel(path.join(dir, "settings.json"));
-  if (model && require("./chatgpt.cjs").isGptModelId(model, gptModels(home))) return { mode: "mixed", reason: "saved-model", model };
+  if (model && require("./chatgpt.cjs").isGptModelId(model, gptModels(home, gptProfileFor(config, key)))) return { mode: "mixed", reason: "saved-model", model };
   return { mode: "claude" };
 }
 
 // The GPT models last listed for the ChatGPT sign-in, without asking OpenAI.
-function gptModels(home) {
-  const cached = readJsonFile(path.join(paths(home).profiles, "chatgpt", "models.json"));
+function gptModels(home, profile = "default") {
+  const cached = readJsonFile(require("./chatgpt.cjs").paths(home, profile).models);
   return cached.status === "ok" && Array.isArray(cached.value.models) ? cached.value.models : [];
 }
 
@@ -736,9 +1164,9 @@ function repairAccount(key, entry, { home, platform, earlier = [] } = {}) {
   else note("todo", "settings.json does not parse, so it was left alone — fix it by hand");
 
   if (isGptAccount(entry)) {
-    const chatgpt = require("./chatgpt.cjs").status({ home });
-    if (!chatgpt.signedIn) note("todo", "ChatGPT is not signed in — run: ccc gpt login");
-    else if (!chatgpt.planUsage) note("todo", "ccc may not use the ChatGPT plan — run ccc gpt login and allow it");
+    const chatgpt = require("./chatgpt.cjs").status({ home, profile: gptProfileFor({ accounts: { [key]: entry } }, key) });
+    if (!chatgpt.signedIn) note("todo", `ChatGPT is not signed in — run: ccc gpt login ${key}`);
+    else if (!chatgpt.planUsage) note("todo", `ccc may not use the ChatGPT plan — run ccc gpt login ${key} and allow it`);
     else note("ok", `signed in with ChatGPT${chatgpt.email ? ` as ${chatgpt.email}` : ""} · ${chatgpt.planLabel}`);
     return { findings, state: { key: String(key), provider: "chatgpt", signedIn: chatgpt.signedIn, accountUuid: null } };
   }
@@ -781,19 +1209,26 @@ const HELP = `ccc — Claude Code Companion
 
   Also: relogin = login, ls = list, rm = remove.
 
+Inside Claude Code started by ccc (macOS and Linux):
+
+  /swap [n]                carry this conversation over to account n, or pick one
+                           from the list; works on an account that is out of
+                           usage, and keeps the conversation's effort level
+
 Account launches bypass tool approvals by default (--dangerously-skip-permissions).
 Use only in trusted projects. An explicit --permission-mode is honored instead.
 
 GPT models, on your ChatGPT plan:
 
-  ccc gpt login            sign in with ChatGPT; adds an account that runs
-                           Claude Code on the GPT models
+  ccc gpt login [n]        sign in with ChatGPT, or make slot n an independent
+                           GPT account without changing the other sign-ins
   ccc <n> --gpt            start account n with the GPT models added to /model
   ccc gpt on <n>           always add them to account n (ccc gpt off <n> stops)
-  ccc gpt sync <n>         copy account n's plugins and public MCP setup into
-                           the ChatGPT profile, preserving existing choices
-  ccc gpt status           show the ChatGPT sign-in and its models
-  ccc gpt logout           sign ChatGPT out
+  ccc gpt sync <n> [target] copy account n's plugins and public MCP setup into
+                           a GPT slot (default: first), keeping existing choices
+  ccc gpt status [n]       show the selected ChatGPT sign-in and its models
+  ccc gpt models [n]       refresh that identity's available GPT models
+  ccc gpt logout [n]       sign only the selected ChatGPT identity out
 
 Claude usage comes live from Claude Code. ChatGPT usage is Codex's allowance,
 shown only for a matching account email; it is not ccc's connected-app cap.
@@ -818,12 +1253,22 @@ const USAGE = `usage: profiles.cjs <command> [args]
   ensure-shared-projects <dir>     link <dir>/projects at ~/.claude/projects
   ensure-link <link> <target>      link <link> at <target>, never replacing
   statusline-command               print the configured statusLine command
+  swap-settings <file> <profile-dir> [-- args]
+                                   add /swap to a launch: its command file, and its
+                                   hook through --settings; prints the arguments
+  swap-hook                        Claude Code's UserPromptSubmit hook, for /swap
+  swap-request <slot> <session>    /swap from ccc's mod: request the swap, close Claude Code
+  swap-target <request>            print the account a /swap request asked for
+  swap-args [--answer] <request> <from> <to> [-- args]
+                                   print copy|same, then the arguments that reopen it
   rename-account <slot>            rename a slot (name from CC_ACCOUNT_NAME)
   remove-account <slot>            take a slot off the list, keeping its files
   repair [slot]                    check one slot or all of them, fixing what it can
   launch-mode <slot> [--gpt]       print how to start a slot: claude, mixed or gpt
+  gpt-profile <slot>               print the GPT identity selected for a slot
   set-gpt <slot> on|off            always add the GPT models to a slot, or stop
-  ensure-gpt-account               print the ChatGPT account's slot, adding one
+  ensure-gpt-account [slot]        print the first GPT slot, or convert a selected
+                                  existing slot into an independent GPT identity
   sync-gpt <source-slot>            merge plugins and public MCP setup into GPT
   help                             print the help ccc shows for \`ccc help\``;
 
@@ -915,6 +1360,94 @@ function main(argv) {
       process.stdout.write(statusLineCommand(p.profiles));
       return 0;
 
+    case "swap-settings": {
+      // swap-settings <settings-file> <profile-dir> [-- <claude arguments>]
+      // Prints the arguments to start Claude Code with, /swap's hook added, each
+      // ended by a NUL. Claude Code works without /swap, so this never fails
+      // the launch: anything wrong prints the arguments unchanged, and why.
+      const [file, profileDir, separator, ...args] = rest;
+      if (!file || !profileDir || (separator !== undefined && separator !== "--")) return usage();
+      let out = args;
+      try {
+        retireSwapCommand(profileDir);
+        out = swapSettingsArgs(args, file, p.profiles);
+      } catch (err) {
+        process.stderr.write(`  /swap is off for this launch: ${err.message}\n`);
+      }
+      process.stdout.write(out.map((arg) => `${arg}\0`).join(""));
+      return 0;
+    }
+
+    case "swap-hook": {
+      // Claude Code's UserPromptSubmit hook. Whatever goes wrong here, a prompt
+      // that is not /swap has to reach the model, so this always exits 0; a
+      // /swap that fails is stopped with the reason, not sent on.
+      let input = "";
+      try {
+        input = fs.readFileSync(0, "utf8");
+      } catch {}
+      // ccc's mod answers /swap inside Claude Code when it is loaded, and says
+      // so; the hook is for a Claude Code that could not load it.
+      if (process.env.CCC_SWAP_MOD === "1") return 0;
+      let output = null;
+      try {
+        output = swapHook(input);
+      } catch (err) {
+        let prompt = "";
+        try {
+          prompt = String(JSON.parse(input).prompt || "");
+        } catch {}
+        if (SWAP_PROMPT.test(prompt.trim())) output = { decision: "block", reason: `ccc could not swap: ${err.message}` };
+      }
+      if (output) process.stdout.write(JSON.stringify(output));
+      return 0;
+    }
+
+    case "swap-request": {
+      // swap-request <slot> <session-id>: /swap, from ccc's mod inside Claude
+      // Code. Prints what happened, for the mod to show.
+      const [slot, session] = rest;
+      if (!/^-?[0-9]+$/.test(slot || "") || !SESSION_ID.test(session || "") || rest.length !== 2) return usage();
+      const env = { ...process.env };
+      // Run by Claude Code itself, so its parent is the Claude Code to close.
+      if (!/^[1-9][0-9]*$/.test(env.CLAUDE_PID || "")) env.CLAUDE_PID = String(process.ppid);
+      let out;
+      try {
+        out = swapHook(JSON.stringify({ session_id: session, prompt: `/swap ${slot}`, transcript_path: findTranscript(session) }), { env });
+      } catch (err) {
+        out = { reason: `ccc could not swap: ${err.message}` };
+      }
+      process.stdout.write(`${out ? out.reason : "Nothing was swapped."}\n`);
+      return 0;
+    }
+
+    case "swap-target": {
+      // Prints the account a /swap asked for, or nothing when it asked for the
+      // list; exits 1 when there is no request still good.
+      if (!rest[0] || rest.length !== 1) return usage();
+      const request = readSwapRequest(rest[0]);
+      if (!request) return 1;
+      process.stdout.write(request.slot || "");
+      return 0;
+    }
+
+    case "swap-args": {
+      // swap-args [--answer] <request> <from-slot> <to-slot> [-- <arguments ccc started with>]
+      // Prints, each ended by a NUL: "copy" when Claude Code will ask to copy the
+      // conversation over (another Claude login) or "same", then the arguments
+      // that reopen it. --answer: the launcher will answer those questions.
+      const answer = rest[0] === "--answer";
+      const [file, from, to, separator, ...args] = answer ? rest.slice(1) : rest;
+      if (!file || !/^[0-9]+$/.test(from || "") || !/^[0-9]+$/.test(to || "")) return usage();
+      if (separator !== undefined && separator !== "--") return usage();
+      const request = readSwapRequest(file);
+      if (!request) return 1;
+      const plan = swapPlan({ home: p.home, request, from, to, args, answer });
+      process.stderr.write(`\n  ${plan.line}\n${plan.hint ? `  ${plan.hint}\n` : ""}\n`);
+      process.stdout.write([plan.copy ? "copy" : "same", ...plan.args].map((arg) => `${arg}\0`).join(""));
+      return 0;
+    }
+
     case "rename-account": {
       const key = rest[0];
       const name = process.env.CC_ACCOUNT_NAME;
@@ -958,6 +1491,15 @@ function main(argv) {
       return 0;
     }
 
+    case "gpt-profile": {
+      if (!/^[1-9][0-9]*$/.test(rest[0] || "") || rest.length !== 1) return usage();
+      const read = readConfig(p.config);
+      if (read.status !== "ok" && read.status !== "missing") return fail("Could not read the account configuration");
+      try { process.stdout.write(gptProfileFor(read.status === "ok" ? read.config : defaultConfig(), rest[0])); }
+      catch (error) { return fail(error.message); }
+      return 0;
+    }
+
     case "set-gpt": {
       const [key, onOff] = rest;
       if (!key || (onOff !== "on" && onOff !== "off")) return usage();
@@ -977,8 +1519,8 @@ function main(argv) {
     }
 
     case "sync-gpt": {
-      if (!/^\d+$/.test(rest[0] || "") || rest.length !== 1) return usage();
-      const result = syncGptWorkflow({ home: p.home, sourceKey: rest[0] });
+      if (rest.length < 1 || rest.length > 2 || rest.some(key => !/^[1-9][0-9]*$/.test(key))) return usage();
+      const result = syncGptWorkflow({ home: p.home, sourceKey: rest[0], targetKey: rest[1] });
       if (result.status === "bad-source") return fail("Choose a configured Claude account as the source. ccc list shows the numbers.");
       if (result.status === "no-gpt") return fail("Add the ChatGPT profile first with: ccc gpt login");
       if (result.status !== "ok") return fail(result.error ? result.error.message : "Could not read the account configuration");
@@ -991,7 +1533,9 @@ function main(argv) {
     }
 
     case "ensure-gpt-account": {
-      const result = ensureGptAccount({ home: p.home, name: process.env.CC_ACCOUNT_NAME || "ChatGPT" });
+      if (rest.length > 1 || (rest[0] !== undefined && !/^[1-9][0-9]*$/.test(rest[0]))) return usage();
+      const result = ensureGptAccount({ home: p.home, key: rest[0], name: process.env.CC_ACCOUNT_NAME || "ChatGPT" });
+      if (result.status === "no-account") return noAccount(rest[0]);
       if (result.status !== "ok") return fail(`Refusing to rewrite ${p.config}: ${result.error.message}`);
       process.stdout.write(result.key);
       return 0;
@@ -1081,11 +1625,22 @@ module.exports = {
   ensureStatusLine,
   ensureLink,
   ensureSharedProjects,
+  SWAP_COMMAND,
+  swapHookCommand,
+  retireSwapCommand,
+  findTranscript,
+  swapSettingsArgs,
+  sessionEffort,
+  swapHook,
+  readSwapRequest,
+  resumeArgs,
+  swapPlan,
   keychainService,
   inKeychain,
   accountState,
   addAccount,
   isGptAccount,
+  gptProfileFor,
   ensureGptAccount,
   syncGptWorkflow,
   savedModel,

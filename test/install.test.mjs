@@ -34,6 +34,23 @@ describe("install.sh", () => {
   // statusline.js is CommonJS with a .js extension. Without this marker, an
   // unrelated ~/package.json declaring {"type":"module"} makes Node parse it as
   // ESM and the statusline dies on every refresh.
+  test("installs /swap: the answer-copy relay and the Claude Code mod", () => {
+    const sb = makeSandbox();
+    try {
+      assert.equal(sb.install().status, 0);
+      assert.ok(existsSync(join(sb.profilesDir, "answer-copy.py")));
+      for (const part of [[".claude-plugin", "plugin.json"], ["hooks", "hooks.json"], ["hooks", "register.ts"]]) {
+        assert.ok(existsSync(join(sb.profilesDir, "swap-mod", ...part)), part.join("/"));
+      }
+      // Installing again replaces the mod rather than layering over it.
+      writeFileSync(join(sb.profilesDir, "swap-mod", "hooks", "stale.ts"), "");
+      assert.equal(sb.install().status, 0);
+      assert.equal(existsSync(join(sb.profilesDir, "swap-mod", "hooks", "stale.ts")), false);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
   test("drops a commonjs marker beside the CommonJS statusline", () => {
     const sb = makeSandbox();
     try {

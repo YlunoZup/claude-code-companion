@@ -481,12 +481,20 @@ describe("ccc.bat and the GPT models", { skip }, () => {
     ccc = join(sb.home, ".local", "bin", "ccc.bat");
     const config = JSON.parse(readFileSync(sb.configPath, "utf8"));
     config.accounts["6"] = { name: "ChatGPT", configDir: "account6", provider: "chatgpt" };
+    config.accounts["7"] = { name: "Separate GPT", configDir: "account7", provider: "chatgpt", chatgptProfile: "7" };
     sb.writeJson(sb.configPath, config);
+    const stub = join(sb.stubs, "claude.cmd");
+    writeFileSync(stub, readFileSync(stub, "utf8").replace(
+      "@echo off",
+      '@echo off\r\n>>"%CCC_TEST_CALLS%" echo gpt-profile=[%CCC_GPT_PROFILE%]'
+    ));
   });
   after(() => sb.cleanup());
 
-  function signIn() {
-    sb.writeJson(join(chatgptDir(), "auth.json"), {
+  const identityDir = (profile) => profile ? join(chatgptDir(), "accounts", profile) : chatgptDir();
+  const lastGptProfile = () => sb.calls().filter((line) => line.startsWith("gpt-profile=")).at(-1);
+  function signIn(profile) {
+    sb.writeJson(join(identityDir(profile), "auth.json"), {
       client_id: "oaiapp_test",
       account: { email: "me@example.com" },
       access_token: "a",
@@ -495,9 +503,9 @@ describe("ccc.bat and the GPT models", { skip }, () => {
       plan_usage: true,
       expires_at: Date.now() + 3600000,
     });
-    sb.writeJson(join(chatgptDir(), "models.json"), { fetchedAt: Date.now(), models: [{ id: "gpt-6.1-sol", name: "GPT-6.1-Sol", efforts: [] }] });
+    sb.writeJson(join(identityDir(profile), "models.json"), { fetchedAt: Date.now(), models: [{ id: "gpt-6.1-sol", name: "GPT-6.1-Sol", efforts: [] }] });
   }
-  const signOut = () => rmSync(chatgptDir(), { recursive: true, force: true });
+  const signOut = (profile) => rmSync(identityDir(profile), { recursive: true, force: true });
 
   test("installs the GPT support files", () => {
     for (const f of ["chatgpt.cjs", "translate.cjs", "router.cjs"]) assert.ok(existsSync(join(sb.profilesDir, f)), `missing ${f}`);
@@ -528,6 +536,39 @@ describe("ccc.bat and the GPT models", { skip }, () => {
     assert.equal(sb.readJson(join(sb.profilesDir, "account6", ".claude.json")).mcpServers.fixture.url, "https://mcp.example.com/rpc");
     assert.equal(cmd(sb, ccc, ["gpt", "sync"]).status, 1);
     assert.equal(cmd(sb, ccc, ["gpt", "sync", "1", "extra"]).status, 1);
+    assert.equal(cmd(sb, ccc, ["gpt", "sync", "1", "7", "extra"]).status, 1);
+    assert.equal(cmd(sb, ccc, ["gpt", "sync", "extra", "7"]).status, 1);
+  });
+
+  test("gpt sync accepts a separate target and leaves the primary GPT workflow alone", () => {
+    const source = join(sb.profilesDir, "account2", ".claude.json");
+    sb.writeJson(source, { mcpServers: { separate: { type: "http", url: "https://separate.example.com/rpc" } } });
+    const primary = join(sb.profilesDir, "account6", ".claude.json");
+    const before = readFileSync(primary, "utf8");
+    const r = cmd(sb, ccc, ["gpt", "sync", "2", "7"]);
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    assert.match(r.stdout, /ChatGPT account 7:/);
+    assert.equal(sb.readJson(join(sb.profilesDir, "account7", ".claude.json")).mcpServers.separate.url, "https://separate.example.com/rpc");
+    assert.equal(readFileSync(primary, "utf8"), before);
+  });
+
+  test("GPT login and logout forward their slot without performing real authentication", () => {
+    const file = join(sb.profilesDir, "chatgpt.cjs");
+    const original = readFileSync(file, "utf8");
+    try {
+      writeFileSync(file, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n');
+      for (const [args, expected] of [
+        [["login", "7", "--force"], ["login", "7", "--force"]],
+        [["logout", "7"], ["logout", "7"]],
+        [["gpt", "login", "7", "--force"], ["login", "7", "--force"]],
+      ]) {
+        const r = cmd(sb, ccc, args);
+        assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+        assert.deepEqual(JSON.parse(r.stdout), expected);
+      }
+    } finally {
+      writeFileSync(file, original);
+    }
   });
 
   test("logging the ChatGPT account out goes to ChatGPT, not Claude Code", () => {
@@ -548,6 +589,101 @@ describe("ccc.bat and the GPT models", { skip }, () => {
     assert.equal(sb.calls().length, before);
   });
 
+  test("slot 7 never borrows the legacy slot 6 authentication", () => {
+    signOut();
+    signIn();
+    const before = sb.calls().length;
+    const r = cmd(sb, ccc, ["7"]);
+    assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`);
+    assert.match(r.stderr, /ccc gpt login/);
+    assert.equal(sb.calls().length, before, "slot 7 must not start using slot 6's auth");
+    assert.ok(existsSync(join(chatgptDir(), "auth.json")), "legacy auth must be left intact");
+    assert.equal(existsSync(join(identityDir("7"), "auth.json")), false);
+  });
+
+  test("slot 7 launches using only its own fake auth and model cache", () => {
+    signOut();
+    signIn("7");
+    const r = cmd(sb, ccc, ["7", "--permission-mode=plan", "-c"]);
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    assert.equal(lastClaudeCall(sb).configDir, join(sb.profilesDir, "account7"));
+    assert.match(plain(lastClaudeCall(sb).args), /^--settings \S+\.json\s+--permission-mode=plan -c$/);
+    assert.equal(lastGptProfile(), "gpt-profile=[7]");
+    assert.equal(existsSync(join(chatgptDir(), "auth.json")), false);
+  });
+
+  for (const [name, output, status] of [
+    ["a resolver error without output", "", 9],
+    ["an error after printing claude", "claude", 9],
+    ["an error after printing gpt", "gpt\n", 9],
+    ["an empty mode", "", 0],
+    ["an invalid mode", "unknown", 0],
+    ["a non-exact mode", "GPT", 0],
+  ]) {
+    test(`launch and authentication stop on ${name}`, () => {
+      const profiles = join(sb.profilesDir, "profiles.cjs");
+      const chatgpt = join(sb.profilesDir, "chatgpt.cjs");
+      const originalProfiles = readFileSync(profiles, "utf8");
+      const originalChatgpt = readFileSync(chatgpt, "utf8");
+      try {
+        writeFileSync(profiles, `if (process.argv[2] === "launch-mode") { process.stdout.write(${JSON.stringify(output)}); process.exit(${status}); }\n${originalProfiles}`);
+        writeFileSync(chatgpt, 'require("node:fs").appendFileSync(process.env.CCC_TEST_CALLS, "unexpected ChatGPT auth\\n");\n');
+        for (const args of [["7"], ["2", "--gpt"], ["login", "7"], ["logout", "7"]]) {
+          const before = sb.calls().length;
+          const r = cmd(sb, ccc, args);
+          assert.equal(r.status, 1, `${args.join(" ")}: ${r.stdout}\n${r.stderr}`);
+          assert.match(r.stdout, /could not resolve the account launch mode/);
+          assert.equal(sb.calls().length, before, "neither Claude nor ChatGPT auth may run after mode resolution fails");
+        }
+      } finally {
+        writeFileSync(profiles, originalProfiles);
+        writeFileSync(chatgpt, originalChatgpt);
+      }
+    });
+  }
+
+  for (const [name, output, status] of [
+    ["an error even after printing a selector", "default", 9],
+    ["an empty selector", "", 0],
+    ["an invalid selector", "not-a-profile", 0],
+  ]) {
+    test(`GPT profile resolution stops launch on ${name}`, () => {
+      signIn();
+      const file = join(sb.profilesDir, "profiles.cjs");
+      const original = readFileSync(file, "utf8");
+      const before = sb.calls().length;
+      try {
+        writeFileSync(file, `if (process.argv[2] === "gpt-profile") { process.stdout.write(${JSON.stringify(output)}); process.exit(${status}); }\n${original}`);
+        const r = cmd(sb, ccc, ["7"]);
+        assert.notEqual(r.status, 0, `${r.stdout}\n${r.stderr}`);
+        assert.match(r.stdout, /could not resolve the GPT identity/);
+        assert.equal(sb.calls().length, before, "resolution must not fall back to another identity");
+      } finally {
+        writeFileSync(file, original);
+      }
+    });
+  }
+
+  test("plain Claude execution clears an inherited GPT selector without leaking the change", () => {
+    const inherited = sb.env.CCC_GPT_PROFILE;
+    sb.env.CCC_GPT_PROFILE = "7";
+    try {
+      for (const args of [["2"], ["login", "2"]]) {
+        const r = cmd(sb, ccc, args);
+        assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+        assert.equal(lastGptProfile(), "gpt-profile=[]");
+      }
+      const probe = join(sb.root, "gpt-profile-probe.bat");
+      writeFileSync(probe, ["@echo off", `call "${ccc}" 2 >nul`, "echo AFTER=[%CCC_GPT_PROFILE%]", ""].join("\r\n"));
+      const r = cmd(sb, probe);
+      assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+      assert.match(r.stdout, /AFTER=\[7\]/);
+    } finally {
+      if (inherited === undefined) delete sb.env.CCC_GPT_PROFILE;
+      else sb.env.CCC_GPT_PROFILE = inherited;
+    }
+  });
+
   test("the ChatGPT account starts Claude Code through the router", () => {
     signIn();
     const r = cmd(sb, ccc, ["6", "-c"]);
@@ -555,6 +691,7 @@ describe("ccc.bat and the GPT models", { skip }, () => {
     const call = lastClaudeCall(sb);
     assert.equal(call.configDir, join(sb.profilesDir, "account6"));
     assert.match(plain(call.args), /^--settings \S+\.json --dangerously-skip-permissions -c$/);
+    assert.equal(lastGptProfile(), "gpt-profile=[default]");
   });
 
   test("--gpt adds the GPT models to a Claude account, and never reaches claude", () => {
@@ -564,6 +701,7 @@ describe("ccc.bat and the GPT models", { skip }, () => {
     const call = lastClaudeCall(sb);
     assert.equal(call.configDir, join(sb.profilesDir, "account2"));
     assert.match(plain(call.args), /^--settings \S+\.json\s+--dangerously-skip-permissions -c$/);
+    assert.equal(lastGptProfile(), "gpt-profile=[default]");
   });
 
   for (const [name, args] of [

@@ -1,3 +1,7 @@
 node_modules/
 box.txt
 verify.txt
+
+# Generated: Python bytecode, and the types Claude Code writes into a loaded mod
+__pycache__/
+mod/*/.claude-plugin/types/

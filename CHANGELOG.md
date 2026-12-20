@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/swap [n]` inside Claude Code carries the conversation over to another
+  account. With no number it opens a list of the accounts in Claude Code's own
+  question dialog, each with how much of its usage is left; the conversation
+  then carries on on the account picked, at the same effort level and on the
+  same model. Nothing reaches the model, so it works on an account that is out
+  of usage. It comes as a Claude Code mod (`mod/ccc-swap`, installed to
+  `~/.claude-profiles/swap-mod`) that `ccc` loads with `--plugin-dir` on every
+  launch, with a `UserPromptSubmit` hook, passed through each launch's own
+  `--settings` file, for a Claude Code that cannot load it.
+- Moving a conversation to another Claude login, Claude Code asks twice whether
+  to copy it over; `answer-copy.py` now answers both, pressing Enter only on the
+  option it has just seen highlighted and leaving anything else to the person.
+  It needs `python3`; `CCC_SWAP_ANSWER=0` turns it off.
+- To make this possible `ccc` stays running behind Claude Code instead of
+  `exec`ing it; Claude Code's exit status is still `ccc`'s. Its body runs from a
+  `main` function, so installing a new `ccc` while one waits cannot feed it the
+  new file half-way through. `picker.mjs --json` prints the accounts and their
+  live usage as data, for the list. macOS and Linux only.
+
 ### Changed
 
 - Account launches now default to `--dangerously-skip-permissions`, including
@@ -19,6 +40,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Numbered ChatGPT commands now select independent identities rather than silently
+  using the first login. Each GPT slot has separate OAuth registration, tokens,
+  models, usage, locks and router sessions; existing primary sign-ins stay put.
+  `ccc gpt login <n>` converts an existing slot while preserving its name and
+  Claude settings. Login links no longer pin the previous email; `--new` replaces
+  only the selected slot's user/workspace-bound registration. Workflow sync can
+  also select a target with `ccc gpt sync <source> [target]`.
+- GPT tool discovery appends newly loaded definitions at their discovery point
+  instead of invalidating the initial prompt prefix. Tool/schema serialization
+  is deterministic; effort, encrypted reasoning and main-session history are
+  preserved. Efficiency guidance avoids unnecessary full-transcript delegation.
+- Cache diagnostics distinguish missing counters from reported zero and expose
+  separate reasoning counts without logging prompts or credentials. Optional
+  capability negotiation remains bounded and can refresh authentication after
+  a capability refusal; unsupported appended tools fall back to the full list.
 - ChatGPT usage percentages no longer disappear when a router left running
   across an upgrade writes an older cache format. Verified snapshots have a
   separate cache, and the statusline refreshes them in the background without

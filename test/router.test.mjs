@@ -92,7 +92,23 @@ function messages(model, more = {}) {
   return { model, max_tokens: 1000, stream: true, system: "sys", messages: [{ role: "user", content: "hi" }], ...more };
 }
 
-async function withRouter(mode, fn, { anthropic, openai, getToken } = {}) {
+function discoveredToolRequest(more = {}) {
+  return messages("gpt-6.1-sol", {
+    metadata: { user_id: JSON.stringify({ session_id: "private-session-marker" }) },
+    tools: [
+      { name: "ToolSearch", input_schema: { type: "object" } },
+      { name: "FixtureEcho", input_schema: { type: "object" }, defer_loading: true },
+    ],
+    messages: [
+      { role: "user", content: "private-history-marker" },
+      { role: "assistant", content: [{ type: "tool_use", name: "ToolSearch", id: "t1", input: { query: "FixtureEcho" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "tool_reference", tool_name: "FixtureEcho" }] }] },
+    ],
+    ...more,
+  });
+}
+
+async function withRouter(mode, fn, { anthropic, openai, getToken, log } = {}) {
   const r = router.createRouter({
     mode,
     key: KEY,
@@ -100,6 +116,7 @@ async function withRouter(mode, fn, { anthropic, openai, getToken } = {}) {
     upstream: anthropic ? anthropic.url : "http://127.0.0.1:9",
     openaiBase: openai ? `${openai.url}/v1` : "http://127.0.0.1:9/v1",
     getToken: getToken || (async ({ force }) => (force ? "tok-2" : "tok-1")),
+    log,
   });
   const port = await r.listen();
   try {
@@ -188,6 +205,25 @@ describe("a Claude account with the GPT models (mixed)", () => {
       },
       { anthropic, openai }
     );
+  });
+
+  test("the selected GPT profile supplies authentication, never the primary profile", async () => {
+    const sb = makeSandbox();
+    const openai = await stub((req, body, res) => sse(res, TEXT_ANSWER));
+    let r;
+    try {
+      const auth = token => ({ client_id: "fixture-client", access_token: token, refresh_token: "fixture-refresh", expires_at: Date.now() + 3600000, plan_usage: true });
+      sb.writeJson(join(sb.profilesDir, "chatgpt", "auth.json"), auth("fixture-primary"));
+      sb.writeJson(join(sb.profilesDir, "chatgpt", "accounts", "7", "auth.json"), auth("fixture-seven"));
+      r = router.createRouter({ mode: "gpt", key: KEY, models: MODELS, home: sb.home, profile: "7", openaiBase: `${openai.url}/v1` });
+      const port = await r.listen();
+      assert.equal((await call(port, { body: messages("gpt-6.1-sol"), headers: { authorization: `Bearer ${KEY}` } })).status, 200);
+      assert.equal(openai.requests[0].headers.authorization, "Bearer fixture-seven");
+      const resolver = r.resolver;
+      const env = router.childEnv("gpt", { CCC_GPT_PROFILE: "default" }, { port, key: KEY, resolver, profile: "7" });
+      assert.equal(env.CCC_GPT_PROFILE, "7");
+      assert.equal(router.childEnv("gpt", { CCC_GPT_PROFILE: "7" }, { port, key: KEY, resolver }).CCC_GPT_PROFILE, "default");
+    } finally { if (r) r.close(); await openai.close(); sb.cleanup(); }
   });
 
   test("a GPT request without the session's key is refused, and nothing reaches OpenAI", async () => {
@@ -446,6 +482,91 @@ describe("when OpenAI says no", () => {
     } finally {
       await openai.close();
     }
+  });
+
+  test("appended tool definitions fall back losslessly if the endpoint refuses them", async () => {
+    const openai = await stub((req, data, res) => {
+      const body = JSON.parse(data);
+      if (body.input.some(i => i.type === "additional_tools")) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "subscription_sharing_unsupported_capability", param: "input", message: "additional_tools is unavailable" } }));
+      } else sse(res, TEXT_ANSWER);
+    });
+    try {
+      await withRouter("gpt", async port => {
+        const body = discoveredToolRequest();
+        for (let i = 0; i < 2; i++) assert.equal((await call(port, { body, headers: { authorization: `Bearer ${KEY}` } })).status, 200);
+        const sent = openai.requests.map(r => JSON.parse(r.body));
+        assert.deepEqual(sent.map(r => r.input.some(i => i.type === "additional_tools")), [true, false, false]);
+        assert.deepEqual(sent[1].tools.map(t => t.name), ["FixtureEcho", "ToolSearch"]);
+        assert.equal(sent[1].input[0].content[0].text, "private-history-marker");
+        assert.equal(sent[1].input[2].call_id, "t1");
+      }, { openai });
+    } finally { await openai.close(); }
+  });
+
+  test("optional-field negotiation remains bounded and can refresh auth after a capability refusal", async () => {
+    const refused = [];
+    let token = "tok-1";
+    let refreshes = 0;
+    const openai = await stub((req, data, res) => {
+      const body = JSON.parse(data);
+      const field = [
+        ["reasoning.summary", body.reasoning.summary !== undefined],
+        ["include", body.include !== undefined],
+        ["prompt_cache_key", body.prompt_cache_key !== undefined],
+        ["parallel_tool_calls", body.parallel_tool_calls !== undefined],
+        ["text", body.text !== undefined],
+        ["additional_tools", body.input.some(i => i.type === "additional_tools")],
+      ].find(([, present]) => present)?.[0];
+      if (field) {
+        refused.push(field);
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "subscription_sharing_unsupported_capability", param: field, message: "unsupported" } }));
+      } else if (req.headers.authorization === "Bearer tok-1") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "invalid_api_key" } }));
+      } else sse(res, TEXT_ANSWER);
+    });
+    try {
+      await withRouter("gpt", async port => {
+        const body = discoveredToolRequest({ thinking: { type: "adaptive" }, output_config: { effort: "max", format: { type: "json_schema", schema: { type: "object" } } }, tool_choice: { type: "auto", disable_parallel_tool_use: true } });
+        const response = await call(port, { body, headers: { authorization: `Bearer ${KEY}` } });
+        assert.equal(response.status, 200, response.text);
+        assert.equal(refused.length, 6);
+        assert.equal(openai.requests.length, 8);
+        assert.equal(refreshes, 1);
+        assert.ok(openai.requests.every(r => JSON.parse(r.body).reasoning.effort === "max"));
+      }, { openai, getToken: async ({ force }) => { if (force) { refreshes++; token = "tok-2"; } return token; } });
+    } finally { await openai.close(); }
+  });
+
+  test("cache diagnostics expose only counts and fingerprints, not instructions, history, or credentials", async () => {
+    const logs = [];
+    const answer = JSON.parse(JSON.stringify(TEXT_ANSWER));
+    answer.at(-1).response.usage.output_tokens = 300;
+    answer.at(-1).response.usage.output_tokens_details = { reasoning_tokens: 200 };
+    const openai = await stub((req, body, res) => sse(res, answer));
+    try {
+      await withRouter("gpt", async port => {
+        const body = discoveredToolRequest({ system: "private-instructions-marker" });
+        for (let i = 0; i < 2; i++) assert.equal((await call(port, { body, headers: { authorization: `Bearer ${KEY}` } })).status, 200);
+        const completed = logs.filter(r => r.status === 200);
+        assert.equal(completed.length, 2);
+        assert.deepEqual(completed[0].cache, completed[1].cache);
+        assert.match(completed[0].cache.key, /^ccc-[0-9a-f]{32}$/);
+        assert.match(completed[0].cache.instructions_hash, /^[0-9a-f]{16}$/);
+        assert.match(completed[0].cache.input_head_hash, /^[0-9a-f]{16}$/);
+        assert.match(completed[0].cache.configuration_hash, /^[0-9a-f]{16}$/);
+        assert.equal(completed[0].cache.input_items, 4);
+        assert.equal(completed[0].cache.deferred_tools, 1);
+        assert.equal(completed[0].token_details.cached_tokens_reported, true);
+        assert.equal(completed[0].token_details.cache_write_tokens_reported, false);
+        assert.equal(completed[0].token_details.reasoning_tokens, 200);
+        assert.equal(completed[0].usage.output_tokens, 300);
+        for (const secret of ["private-instructions-marker", "private-history-marker", "private-session-marker", "tok-1", KEY]) assert.equal(JSON.stringify(logs).includes(secret), false);
+      }, { openai, log: row => logs.push(row) });
+    } finally { await openai.close(); }
   });
 
   test("a field the endpoint refuses is left out, then and for the rest of the session", async () => {

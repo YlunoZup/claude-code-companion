@@ -88,9 +88,11 @@ function buildAccounts(config) {
       sameAs: null,
     };
     if (base.gptAccount) {
-      const signIn = chatgpt.status();
+      const profile = profiles.gptProfileFor(config, key);
+      const signIn = chatgpt.status({ home: HOME, profile });
       return {
         ...base,
+        profile,
         dir: entry.configDir ? join(PROFILES_DIR, entry.configDir) : null,
         ready: signIn.signedIn && signIn.planUsage,
         email: signIn.email,
@@ -140,15 +142,16 @@ async function loadUsage(accounts) {
   const tty = process.stderr.isTTY;
   process.stderr.write(`  ${c.dim}Checking live usage…${c.reset}${tty ? "" : "\n"}`);
 
-  const [answers, plan] = await Promise.all([
+  const [answers, plans] = await Promise.all([
     Promise.all(asking.map((a) => usage.fetchUsage(a.configDir ? a.dir : null))),
-    chatgptAccounts.length ? chatgpt.planLimits({ maxAgeMs: 0 }) : null,
+    Promise.all(chatgptAccounts.map((a) => chatgpt.planLimits({ home: HOME, profile: a.profile, maxAgeMs: 0 }))),
   ]);
   asking.forEach((a, i) => (a.usage = answers[i]));
-  for (const acc of chatgptAccounts) {
+  chatgptAccounts.forEach((acc, i) => {
+    const plan = plans[i];
     acc.planLimits = plan;
     if (plan && plan.status === "ok" && plan.planType) acc.planLabel = chatgpt.planLabel(plan.planType);
-  }
+  });
   for (const acc of accounts) {
     if (acc.sameAs) acc.usage = accounts.find((a) => a.key === acc.sameAs).usage;
   }
@@ -214,7 +217,7 @@ function render(accounts, now = Date.now()) {
     const planLen = stripAnsi(planStr).length;
     const who = acc.email || acc.display;
     if (!acc.ready) {
-      boxRow(`         ${planStr}${c.dim}  ·  ${acc.gptAccount ? "ccc gpt login" : `ccc login ${acc.key}`}${c.reset}`);
+      boxRow(`         ${planStr}${c.dim}  ·  ${acc.gptAccount && acc.profile === "default" ? "ccc gpt login" : `ccc login ${acc.key}`}${c.reset}`);
     } else if (who) {
       const budget = W - 9 - planLen - 5;
       const whoStr = clip(who, budget);
@@ -312,7 +315,8 @@ function prompt(accounts) {
     rl.close();
 
     if (!acc.ready && acc.gptAccount) {
-      log(`\n  ${c.yellow}${acc.name} is not signed in to ChatGPT yet. Run: ccc gpt login${c.reset}\n`);
+      const login = acc.profile === "default" ? "ccc gpt login" : `ccc login ${acc.key}`;
+      log(`\n  ${c.yellow}${acc.name} is not signed in to ChatGPT yet. Run: ${login}${c.reset}\n`);
       process.exit(0);
     }
     if (!acc.ready) {
@@ -332,7 +336,35 @@ function prompt(accounts) {
   rl.prompt();
 }
 
+// --json: the accounts and their live usage as data, one JSON array on stdout,
+// for /swap's list inside Claude Code. Percentages are what is left, or null.
+async function printJson() {
+  let accounts;
+  try {
+    accounts = buildAccounts(loadConfig());
+  } catch (err) {
+    process.stderr.write(`  ${err.message}\n`);
+    process.exit(1);
+  }
+  await loadUsage(accounts);
+  const leftOf = (acc, win) => {
+    const u = acc.usage;
+    return u && u.status === "ok" && u[win] ? Math.round(u[win].left) : null;
+  };
+  const rows = accounts.map((acc) => ({
+    key: acc.key,
+    name: acc.name,
+    ready: !!acc.ready,
+    gpt: !!acc.gptAccount,
+    sameAs: acc.sameAs || null,
+    fiveHourLeft: leftOf(acc, "fiveHour"),
+    weekLeft: leftOf(acc, "weekly"),
+  }));
+  process.stdout.write(JSON.stringify(rows) + "\n");
+}
+
 async function main(argv = process.argv.slice(2)) {
+  if (argv.includes("--json")) return printJson();
   const listOnly = argv.includes("--list");
   if (listOnly) write = (text) => process.stdout.write(text);
 

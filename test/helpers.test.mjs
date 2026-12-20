@@ -75,7 +75,7 @@ export function makeSandbox(opts = {}) {
     CCC_GIT_TIMEOUT_MS: "60000",
   };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("ANTHROPIC_") || ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CCC_ROUTER", "CCC_OPENAI_API_URL", "CCC_CHATGPT_AUTH_URL"].includes(key)) delete env[key];
+    if (key.startsWith("ANTHROPIC_") || ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CCC_ROUTER", "CCC_GPT_PROFILE", "CCC_OPENAI_API_URL", "CCC_CHATGPT_AUTH_URL"].includes(key)) delete env[key];
   }
   env.CCC_CHATGPT_AUTH_URL = "http://127.0.0.1:9";
   env.CCC_OPENAI_API_URL = "http://127.0.0.1:9/v1";
@@ -181,11 +181,12 @@ export function makeSandbox(opts = {}) {
   };
 }
 
-export function seedChatgptUsage(sb, limits) {
-  const auth = { client_id: "oaiapp_fixture", login_id: "fixture-login", account: { sub: "fixture-user", email: "me@example.com" }, refresh_token: "fixture-refresh", plan_usage: true };
+export function seedChatgptUsage(sb, limits, { profile = "default", email = "me@example.com" } = {}) {
+  const auth = { client_id: "oaiapp_fixture", login_id: "fixture-login", account: { sub: "fixture-user", email }, refresh_token: "fixture-refresh", plan_usage: true };
   const accountKey = createHash("sha256").update(JSON.stringify([auth.client_id, auth.account.sub, auth.account.email, auth.login_id])).digest("hex");
-  sb.writeJson(join(sb.profilesDir, "chatgpt", "auth.json"), auth);
-  sb.writeJson(join(sb.profilesDir, "chatgpt", "limits-v2.json"), { source: "codex", accountKey, checkId: "fixture-check", ...limits });
+  const dir = profile === "default" ? join(sb.profilesDir, "chatgpt") : join(sb.profilesDir, "chatgpt", "accounts", profile);
+  sb.writeJson(join(dir, "auth.json"), auth);
+  sb.writeJson(join(dir, "limits-v2.json"), { source: "codex", accountKey, checkId: "fixture-check", ...limits });
 }
 
 // A stub that logs its name, CLAUDE_CONFIG_DIR and arguments instead of doing
