@@ -180,6 +180,16 @@ run_account() {
     # A ccc started from inside Claude Code inherits the outer one's request
     # file; a /swap in here must never move the conversation out there.
     unset CCC_SWAP_FILE CCC_SUPERVISOR_PID CCC_SLOT
+
+    # /swap needs ps, kill and a pseudo-terminal: Git Bash on Windows starts
+    # Claude Code as it always has, without it.
+    case "$(uname -s 2>/dev/null)" in
+        MINGW* | MSYS* | CYGWIN*)
+            launch "$slot" "${args[@]}"
+            return
+            ;;
+    esac
+
     SWAP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ccc-swap.XXXXXX" 2>/dev/null) || SWAP_DIR=
     if [[ -z "$SWAP_DIR" ]]; then
         # Nowhere private to leave a request: start without /swap.
@@ -368,4 +378,7 @@ run_account "$SLOT" "$@"
 exit
 }
 
+# main always exits on its own; the exit on the same line is in case it ever
+# does not, so bash never reads past this line of a file replaced meanwhile.
+# shellcheck disable=SC2317
 main "$@"; exit

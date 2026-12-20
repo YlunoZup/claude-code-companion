@@ -1378,7 +1378,7 @@ describe("sessionEffort", () => {
   });
 });
 
-describe("swapHook", () => {
+describe("swapHook", { skip: IS_WINDOWS && "the Windows launcher does not offer /swap" }, () => {
   // A process standing in for Claude Code: its parent is this test, which
   // stands in for the ccc that started it.
   function fakeClaude() {
