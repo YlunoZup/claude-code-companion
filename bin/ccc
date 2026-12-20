@@ -381,4 +381,4 @@ exit
 # main always exits on its own; the exit on the same line is in case it ever
 # does not, so bash never reads past this line of a file replaced meanwhile.
 # shellcheck disable=SC2317
-main "$@"; exit
+{ main "$@"; exit; }
