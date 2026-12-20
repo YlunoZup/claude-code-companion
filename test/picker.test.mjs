@@ -389,6 +389,87 @@ describe("--list", () => {
   });
 });
 
+describe("--json", () => {
+  test("prints the accounts and what each has left as data, for /swap's list", () => {
+    const sb = makeSandbox();
+    try {
+      sb.writeJson(sb.configPath, { accounts: { 2: { name: "Work", configDir: "account2" }, 3: { name: "Client", configDir: "account3" } } });
+      sb.signIn("account2", { email: "work@example.com" });
+      sb.setUsage({ account2: usageAnswer({ fiveHour: 10, weekly: 60 }) });
+
+      const r = sb.node("src/picker.mjs", ["--json"], {}, "");
+      assert.equal(r.status, 0, r.stderr);
+      const rows = JSON.parse(r.stdout);
+      assert.deepEqual(rows[0], { key: "2", name: "Work", ready: true, gpt: false, sameAs: null, fiveHourLeft: 90, weekLeft: 40 });
+      assert.deepEqual(rows[1], { key: "3", name: "Client", ready: false, gpt: false, sameAs: null, fiveHourLeft: null, weekLeft: null });
+    } finally {
+      sb.cleanup();
+    }
+  });
+});
+
+describe("independent ChatGPT accounts", () => {
+  function configure(sb) {
+    sb.writeJson(sb.configPath, {
+      accounts: {
+        6: { name: "Primary", configDir: "account6", provider: "chatgpt" },
+        7: { name: "Loopsmiths", configDir: "account7", provider: "chatgpt", chatgptProfile: "7" },
+      },
+    });
+  }
+
+  function seed(sb, profile, email, left, planType) {
+    seedChatgptUsage(sb, {
+      status: "ok", planType, fetchedAt: Date.now(),
+      windows: [{ label: "week", minutes: 10080, used: 100 - left, left, resetsAt: Date.now() + 86400000 }],
+    }, { profile, email });
+  }
+
+  test("each slot shows only its own identity, plan and usage, even with an inherited GPT profile", () => {
+    const sb = makeSandbox();
+    try {
+      configure(sb);
+      seed(sb, "default", "primary@example.com", 91, "pro");
+      seed(sb, "7", "loops@example.com", 34, "plus");
+      const r = sb.node("src/picker.mjs", ["--list"], { CCC_GPT_PROFILE: "7" });
+      assert.equal(r.status, 0, r.stderr);
+      const ui = stripAnsi(r.stdout);
+      const primary = ui.slice(ui.indexOf("[6]"), ui.indexOf("[7]"));
+      const independent = ui.slice(ui.indexOf("[7]"));
+      assert.match(primary, /primary@example\.com\s+·\s+ChatGPT Pro 200/);
+      assert.match(primary, /91% left/);
+      assert.doesNotMatch(primary, /loops@example\.com|34% left/);
+      assert.match(independent, /loops@example\.com\s+·\s+ChatGPT Plus/);
+      assert.match(independent, /34% left/);
+      assert.doesNotMatch(independent, /primary@example\.com|91% left/);
+      assert.equal(sb.node("src/picker.mjs", [], { CCC_NO_USAGE: "1" }, "7\n").stdout, "7");
+    } finally { sb.cleanup(); }
+  });
+
+  for (const signedIn of ["default", "7"]) {
+    test(`a signed-out slot cannot borrow the ${signedIn} identity or limits`, () => {
+      const sb = makeSandbox();
+      try {
+        configure(sb);
+        seed(sb, signedIn, "signed-in@example.com", 83, "pro");
+        const r = sb.node("src/picker.mjs", ["--list"], { CCC_GPT_PROFILE: signedIn });
+        assert.equal(r.status, 0, r.stderr);
+        const ui = stripAnsi(r.stdout);
+        const signedOut = signedIn === "default" ? "7" : "6";
+        const section = signedOut === "7" ? ui.slice(ui.indexOf("[7]")) : ui.slice(ui.indexOf("[6]"), ui.indexOf("[7]"));
+        assert.match(section, /not logged in/);
+        assert.doesNotMatch(section, /signed-in@example\.com|83% left/);
+        const login = signedOut === "7" ? /ccc login 7/ : /ccc gpt login/;
+        assert.match(section, login);
+        const pick = sb.node("src/picker.mjs", [], { CCC_NO_USAGE: "1" }, `${signedOut}\n`);
+        assert.equal(pick.status, 0, pick.stderr);
+        assert.equal(pick.stdout, "");
+        assert.match(stripAnsi(pick.stderr), login);
+      } finally { sb.cleanup(); }
+    });
+  }
+});
+
 describe("the ChatGPT account", () => {
   const usageCalls = (sb) => sb.calls().filter((l) => l.startsWith("claude-usage "));
 

@@ -79,7 +79,7 @@ const HOP_BY_HOP = new Set([
 
 // Fields the router adds to a Responses request that the endpoint may turn
 // down; once it has, they are left out for the rest of the session.
-const OPTIONAL_FIELDS = ["reasoning.summary", "include", "prompt_cache_key", "parallel_tool_calls", "text"];
+const OPTIONAL_FIELDS = ["reasoning.summary", "include", "prompt_cache_key", "parallel_tool_calls", "text", "additional_tools"];
 
 // ── Small helpers ────────────────────────────────────────────
 
@@ -162,6 +162,19 @@ function sseParser(onEvent) {
   };
 }
 
+function cacheInfo(request) {
+  const digest = (value) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
+  return {
+    key: request.prompt_cache_key || null,
+    instructions_hash: digest(request.instructions || ""),
+    tools_hash: digest(request.tools || []),
+    input_head_hash: digest(request.input.slice(0, 2)),
+    configuration_hash: digest([request.model, request.reasoning, request.tool_choice, request.parallel_tool_calls, request.text]),
+    input_items: request.input.length,
+    deferred_tools: request.input.filter((item) => item.type === "additional_tools").reduce((n, item) => n + item.tools.length, 0),
+  };
+}
+
 // ── Models ───────────────────────────────────────────────────
 
 // The model a request for GPT should go to. On the ChatGPT account every
@@ -200,7 +213,7 @@ function createRouter(opts) {
   const { mode, key, models = [], log = () => {}, onAnswer = () => {} } = opts;
   const upstream = new URL(opts.upstream || DEFAULT_UPSTREAM);
   const openaiBase = (opts.openaiBase || chatgpt.API_BASE).replace(/\/+$/, "");
-  const getToken = opts.getToken || ((o) => chatgpt.getAccessToken({ home: opts.home, ...o }));
+  const getToken = opts.getToken || ((o) => chatgpt.getAccessToken({ home: opts.home, profile: opts.profile, ...o }));
   const resolver = modelResolver(models, mode);
   const omit = new Set();
   const agents = { http: new http.Agent({ keepAlive: true }), https: new https.Agent({ keepAlive: true }) };
@@ -356,7 +369,8 @@ function createRouter(opts) {
       return fail(err.code === "refresh_failed" ? 529 : 403, err.code === "refresh_failed" ? "overloaded_error" : "permission_error", `ChatGPT: ${err.message}`, err.code === "refresh_failed", { error: err.code });
     }
 
-    for (let attempt = 0; attempt < 4; attempt++) {
+    let refreshed = false;
+    for (let attempt = 0; attempt < OPTIONAL_FIELDS.length + 2; attempt++) {
       if (aborted) return;
       const { request, names } = translate.toResponsesRequest(body, { model, displayName: info.name, efforts: info.efforts, omit });
       let upRes;
@@ -368,7 +382,8 @@ function createRouter(opts) {
       }
       if (aborted) return upRes.destroy();
 
-      if (upRes.statusCode === 401 && attempt === 0) {
+      if (upRes.statusCode === 401 && !refreshed) {
+        refreshed = true;
         upRes.resume();
         try {
           token = await getToken({ force: true });
@@ -402,6 +417,7 @@ function createRouter(opts) {
         stops: Array.isArray(body.stop_sequences) ? body.stop_sequences.filter((s) => typeof s === "string" && s) : [],
         started,
         requestId: upRes.headers["x-request-id"],
+        cache: cacheInfo(request),
       });
     }
     return fail(400, "invalid_request_error", "ChatGPT: the request was refused repeatedly", false);
@@ -413,7 +429,7 @@ function createRouter(opts) {
   // the HTTP error Anthropic would give, and "prompt is too long" is what makes
   // Claude Code compact the conversation and try again. A model slow to start
   // gets the stream opened anyway after a while, so the pings keep it alive.
-  function streamBack(upRes, res, { cancelled = () => false, effort, model, names, wantsStream, thinking, stops, started, requestId }) {
+  function streamBack(upRes, res, { cancelled = () => false, effort, model, names, wantsStream, thinking, stops, started, requestId, cache }) {
     let lastWrite = Date.now();
     let opened = false;
     const held = [];
@@ -473,6 +489,8 @@ function createRouter(opts) {
         ms: Date.now() - started,
         request_id: requestId,
         usage: translator.error || translator.message.stop_reason === "stop_sequence" ? undefined : translator.message.usage,
+        token_details: translator.error || translator.message.stop_reason === "stop_sequence" ? undefined : translator.usageDetails,
+        cache,
         usage_incomplete: translator.message.stop_reason === "stop_sequence" ? true : undefined,
       });
       if (!translator.error) {
@@ -669,8 +687,8 @@ function withSettings(args, ours, file) {
 }
 
 // The environment Claude Code runs in.
-function childEnv(mode, env, { port, key, resolver }) {
-  const out = { ...env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, CCC_ROUTER: mode };
+function childEnv(mode, env, { port, key, resolver, profile = "default" }) {
+  const out = { ...env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, CCC_ROUTER: mode, CCC_GPT_PROFILE: profile };
   if (mode === "gpt") {
     // No Claude login on this account: the router's own key stands in, and
     // every model name Claude Code reaches for is a GPT model.
@@ -787,25 +805,26 @@ function runChild(command, args, env, cleanup) {
 }
 
 // Start the router, then Claude Code through it, and wait for Claude Code.
-async function launch({ mode, args = [], env = process.env, home, claude = "claude", warn = (l) => process.stderr.write(`  ${l}\n`) } = {}) {
-  const p = chatgpt.paths(home);
-  const signedIn = chatgpt.status({ home });
+async function launch({ mode, profile = "default", args = [], env = process.env, home, claude = "claude", warn = (l) => process.stderr.write(`  ${l}\n`) } = {}) {
+  const p = chatgpt.paths(home, profile);
+  const signedIn = chatgpt.status({ home, profile });
+  const login = profile === "default" ? "ccc gpt login" : `ccc gpt login ${profile}`;
 
   if (mode === "gpt" && !signedIn.signedIn) {
-    warn("ChatGPT is not signed in. Sign in with:  ccc gpt login");
+    warn(`ChatGPT is not signed in. Sign in with:  ${login}`);
     return 1;
   }
   if (mode === "gpt" && !signedIn.planUsage) {
-    warn("ccc is not allowed to use your ChatGPT plan. Sign in again and allow it:  ccc gpt login");
+    warn(`ccc is not allowed to use your ChatGPT plan. Sign in again and allow it:  ${login}`);
     return 1;
   }
   if (mode === "mixed" && !signedIn.signedIn) {
     warn("ChatGPT is not signed in, so the GPT models will ask you to sign in first:  ccc gpt login");
   }
 
-  const models = signedIn.signedIn ? await chatgpt.listModels({ home, timeoutMs: 6000 }) : [];
+  const models = signedIn.signedIn ? await chatgpt.listModels({ home, profile, timeoutMs: 6000 }) : [];
   if (mode === "gpt" && models.length === 0) {
-    warn("OpenAI did not list any GPT models for this sign-in. Check your connection, or run:  ccc gpt models");
+    warn(`OpenAI did not list any GPT models for this sign-in. Check your connection, or run:  ccc gpt models${profile === "default" ? "" : ` ${profile}`}`);
     return 1;
   }
 
@@ -816,7 +835,7 @@ async function launch({ mode, args = [], env = process.env, home, claude = "clau
   const refreshLimits = () => {
     if (asking || env.CCC_NO_USAGE) return;
     asking = chatgpt
-      .planLimits({ home, env })
+      .planLimits({ home, profile, env })
       .catch(() => {})
       .finally(() => (asking = null));
   };
@@ -836,6 +855,7 @@ async function launch({ mode, args = [], env = process.env, home, claude = "clau
     key,
     models,
     home,
+    profile,
     upstream: mode === "mixed" && env.ANTHROPIC_BASE_URL ? env.ANTHROPIC_BASE_URL : DEFAULT_UPSTREAM,
     log: makeLog(p.log),
     onAnswer: refreshLimits,
@@ -847,7 +867,7 @@ async function launch({ mode, args = [], env = process.env, home, claude = "clau
       fs.unlinkSync(settingsFile);
     } catch {}
   };
-  return runChild(claude, finalArgs, childEnv(mode, env, { port, key, resolver: router.resolver }), cleanup);
+  return runChild(claude, finalArgs, childEnv(mode, env, { port, key, resolver: router.resolver, profile }), cleanup);
 }
 
 // ── CLI ──────────────────────────────────────────────────────
@@ -865,11 +885,13 @@ async function main(argv) {
   const args = split >= 0 ? rest.slice(split + 1) : [];
   const modeAt = own.indexOf("--mode");
   const mode = modeAt >= 0 ? own[modeAt + 1] : null;
-  if (mode !== "gpt" && mode !== "mixed") {
-    process.stderr.write("usage: router.cjs launch --mode gpt|mixed [-- claude args...]\n");
+  const profileAt = own.indexOf("--profile");
+  const profile = profileAt >= 0 ? own[profileAt + 1] : "default";
+  if ((mode !== "gpt" && mode !== "mixed") || own.length !== (profileAt >= 0 ? 4 : 2) || (profile !== "default" && !/^[1-9][0-9]*$/.test(profile || ""))) {
+    process.stderr.write("usage: router.cjs launch --mode gpt|mixed [--profile default|number] [-- claude args...]\n");
     return 1;
   }
-  return launch({ mode, args });
+  return launch({ mode, args, profile });
 }
 
 module.exports = {

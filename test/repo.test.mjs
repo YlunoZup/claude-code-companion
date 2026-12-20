@@ -110,6 +110,11 @@ describe("the installers ship what they reference", () => {
     "config.example.json",
     join("bin", "ccc"),
     join("bin", "ccc.bat"),
+    join("src", "answer-copy.py"),
+    join("mod", ".claude-plugin", "marketplace.json"),
+    join("mod", "ccc-swap", ".claude-plugin", "plugin.json"),
+    join("mod", "ccc-swap", "hooks", "hooks.json"),
+    join("mod", "ccc-swap", "hooks", "register.ts"),
   ];
 
   for (const file of referenced) {
@@ -133,7 +138,7 @@ describe("the installers ship what they reference", () => {
   test("install.sh and install.bat copy the same set of files", () => {
     const sh = read("install.sh");
     const bat = read("install.bat");
-    for (const name of ["profiles.cjs", "picker.mjs", "usage.cjs", "statusline.js", "config.example.json"]) {
+    for (const name of ["profiles.cjs", "picker.mjs", "usage.cjs", "statusline.js", "config.example.json", "answer-copy.py", "ccc-swap"]) {
       assert.ok(sh.includes(name), `install.sh never mentions ${name}`);
       assert.ok(bat.includes(name), `install.bat never mentions ${name}`);
     }

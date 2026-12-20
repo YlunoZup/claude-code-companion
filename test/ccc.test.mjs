@@ -6,17 +6,35 @@
 
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { gitBashCannotUse, makeSandbox, usageAnswer } from "./helpers.test.mjs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { gitBashCannotUse, IS_WINDOWS, makeSandbox, usageAnswer } from "./helpers.test.mjs";
+
+// Every launch carries /swap's hook in a --settings file of its own, put in
+// front of the arguments; the tests under "/swap" check it. Everywhere else it
+// is set aside, so those tests go on asserting exactly what reaches claude.
+const SWAP_SETTINGS = /^--settings (\S*ccc-swap\.[^/\s]+\/settings\.json)(?: --plugin-dir \S+[\\/](?:swap-mod|ccc-swap))?(?: |$)/;
 
 /** Parse the last recorded stub invocation. */
 function lastCall(sb) {
   const calls = sb.calls().filter((l) => l.startsWith("claude "));
   assert.ok(calls.length > 0, "claude was never launched");
-  const m = /^claude cfg=\[(.*)\] args=\[(.*)\]$/.exec(calls[calls.length - 1]);
-  assert.ok(m, `unparsable call line: ${calls[calls.length - 1]}`);
-  return { configDir: m[1], args: m[2] };
+  return parseCall(calls[calls.length - 1]);
+}
+
+function parseCall(line) {
+  const m = /^claude cfg=\[(.*)\] args=\[(.*)\]$/.exec(line);
+  assert.ok(m, `unparsable call line: ${line}`);
+  const swap = SWAP_SETTINGS.exec(m[2]);
+  return { configDir: m[1], args: swap ? m[2].slice(swap[0].length) : m[2] };
+}
+
+/** The --settings file a recorded launch was given for /swap, or null. */
+function swapSettingsOf(line) {
+  const m = /^claude cfg=\[.*\] args=\[(.*)\]$/.exec(line);
+  const swap = m && SWAP_SETTINGS.exec(m[1]);
+  return swap ? swap[1] : null;
 }
 
 describe("ccc <number>", () => {
@@ -703,11 +721,79 @@ describe("ccc repair", () => {
 
 // ── The GPT models ───────────────────────────────────────────
 
+describe("independent GPT slots in the Bash launcher", () => {
+  let sb;
+  before(() => {
+    sb = makeSandbox();
+    assert.equal(sb.install().status, 0);
+    const config = sb.readJson(sb.configPath);
+    config.accounts["6"] = { name: "Primary GPT", configDir: "account6", provider: "chatgpt" };
+    config.accounts["7"] = { name: "Separate GPT", configDir: "account7", provider: "chatgpt", chatgptProfile: "7" };
+    sb.writeJson(sb.configPath, config);
+  });
+  after(() => sb.cleanup());
+
+  test("numbered auth commands forward the selected slot", () => {
+    const file = join(sb.profilesDir, "chatgpt.cjs");
+    const original = readFileSync(file, "utf8");
+    try {
+      writeFileSync(file, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n');
+      for (const [args, expected] of [
+        [["login", "7", "--new"], ["login", "7", "--new"]],
+        [["logout", "7"], ["logout", "7"]],
+        [["gpt", "login", "7", "--no-browser"], ["login", "7", "--no-browser"]],
+      ]) {
+        const r = sb.ccc(args);
+        assert.equal(r.status, 0, r.stderr);
+        assert.deepEqual(JSON.parse(r.stdout), expected);
+      }
+    } finally {
+      writeFileSync(file, original);
+    }
+  });
+
+  test("slot 7 refuses primary auth and launches only with its own catalog and identity", () => {
+    const root = join(sb.profilesDir, "chatgpt");
+    const seed = (dir, id, email) => {
+      sb.writeJson(join(dir, "auth.json"), {
+        client_id: "oaiapp_fixture", account: { email }, access_token: "fake-access",
+        refresh_token: "fake-refresh", plan_usage: true, expires_at: Date.now() + 3600000,
+      });
+      sb.writeJson(join(dir, "models.json"), { fetchedAt: Date.now(), models: [{ id, name: id, efforts: [] }] });
+    };
+    seed(root, "gpt-six", "six@example.com");
+    const primary = readFileSync(join(root, "auth.json"), "utf8");
+    let r = sb.ccc(["7"]);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /ccc gpt login 7/);
+    assert.equal(sb.calls().length, 0);
+
+    const probe = join(sb.root, "capture-gpt.cjs");
+    const capture = join(sb.root, "gpt-launch.json");
+    writeFileSync(probe, `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const settings = JSON.parse(fs.readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
+fs.writeFileSync(process.env.CCC_TEST_CAPTURE_FILE, JSON.stringify({ profile: process.env.CCC_GPT_PROFILE, models: settings.modelPicker.options.map(o => o.model) }));
+`);
+    sb.env.CCC_TEST_CAPTURE_SCRIPT = probe;
+    sb.env.CCC_TEST_CAPTURE_FILE = capture;
+    writeFileSync(join(sb.stubs, "claude"), '#!/bin/sh\nexec node "$CCC_TEST_CAPTURE_SCRIPT" "$@"\n', { mode: 0o755 });
+    if (IS_WINDOWS) writeFileSync(join(sb.stubs, "claude.cmd"), '@echo off\r\nnode "%CCC_TEST_CAPTURE_SCRIPT%" %*\r\nexit /b %ERRORLEVEL%\r\n');
+    seed(join(root, "accounts", "7"), "gpt-seven", "seven@example.com");
+    r = sb.ccc(["7", "--permission-mode", "plan"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(capture, "utf8")), { profile: "7", models: ["gpt-seven"] });
+    assert.equal(readFileSync(join(root, "auth.json"), "utf8"), primary);
+  });
+});
+
 describe("ccc and the GPT models", () => {
   let sb;
   const chatgptDir = () => join(sb.profilesDir, "chatgpt");
   // cmd.exe hands a .cmd stub its arguments still quoted.
-  const plain = (args) => args.replace(/"/g, "");
+  // The /swap mod rides along through the router as well; set aside like the
+  // rest of /swap's plumbing, so these assert the routing alone.
+  const plain = (args) => args.replace(/"/g, "").replace(/ --plugin-dir \S+[\\/](?:swap-mod|ccc-swap)(?= |$)/, "");
 
   before(() => {
     sb = makeSandbox();
@@ -852,5 +938,299 @@ describe("ccc and the GPT models", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.equal(lastCall(sb).configDir, join(sb.profilesDir, "account2"));
     assert.match(plain(lastCall(sb).args), /^--settings \S+\.json --dangerously-skip-permissions$/);
+  });
+});
+
+// ── /swap ────────────────────────────────────────────────────
+
+const SESSION = "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9";
+
+// A claude that stands in for Claude Code and, on its first run, for the /swap
+// hook inside it: it leaves `request` where ccc said to, then exits the way
+// SIGTERM leaves Claude Code. Every run records the /swap environment it got
+// and keeps a copy of its --settings file, which ccc deletes on the way out.
+function writeSwapStub(sb, { request = null, ageMs = 0, firstExit = 143, laterExit = 0 } = {}) {
+  const marker = join(sb.root, "swap-ran");
+  const copies = join(sb.root, "swap-settings");
+  const lines = [
+    "#!/bin/sh",
+    `if [ "$1" = "-p" ]; then exec node "${join(sb.stubs, "claude-usage.mjs")}" "$@"; fi`,
+    `printf '%s cfg=[%s] args=[%s]\\n' claude "\${CLAUDE_CONFIG_DIR-<unset>}" "$*" >> "$CCC_TEST_CALLS"`,
+    `if [ -t 0 ]; then tty=yes; else tty=no; fi`,
+    `printf 'swap-env slot=[%s] file=[%s] tty=[%s]\\n' "\${CCC_SLOT-}" "\${CCC_SWAP_FILE-}" "$tty" >> "$CCC_TEST_CALLS"`,
+    `n=$(ls "${copies}" 2>/dev/null | wc -l | tr -d ' ')`,
+    `if [ "$1" = "--settings" ]; then mkdir -p "${copies}"; cp "$2" "${copies}/$n.json"; fi`,
+    `if [ ! -f "${marker}" ]; then`,
+    `  : > "${marker}"`,
+  ];
+  if (request) {
+    const json = JSON.stringify({ ...request, at: "__AT__" }).replace('"__AT__"', "%s");
+    lines.push(`  printf '${json}' "$(( $(date +%s) * 1000 - ${ageMs} ))" > "$CCC_SWAP_FILE"`);
+  }
+  lines.push(`  exit ${firstExit}`, "fi", `exit ${laterExit}`);
+  const file = join(sb.stubs, "claude");
+  writeFileSync(file, lines.join("\n") + "\n");
+  chmodSync(file, 0o755);
+}
+
+function claudeCalls(sb) {
+  return sb.calls().filter((l) => l.startsWith("claude "));
+}
+
+describe("/swap carries the conversation to another account", { skip: IS_WINDOWS && "the Windows launcher does not offer /swap" }, () => {
+  let sb;
+  const env = () => ({ ...sb.env, CCC_NO_USAGE: "1" });
+  const fresh = () => {
+    sb = makeSandbox();
+    const r = sb.install();
+    assert.equal(r.status, 0, r.stderr);
+  };
+  const done = () => sb.cleanup();
+
+  test("/swap <n> reopens it on account n, with its effort and its model, and keeps the other arguments", () => {
+    fresh();
+    try {
+      sb.writeJson(join(sb.profilesDir, "account3", "settings.json"), { model: "opus[1m]" });
+      writeSwapStub(sb, { request: { session: SESSION, slot: "2", from: "3", effort: "max" } });
+
+      // The prompt goes before --add-dir, which takes every word after it.
+      const r = sb.ccc(["3", "-c", "fix the bug", "--add-dir", "/tmp/a", "/tmp/b"], { env: env() });
+      assert.equal(r.status, 0, r.stderr);
+
+      const calls = claudeCalls(sb);
+      assert.equal(calls.length, 2, calls.join("\n"));
+      assert.deepEqual(parseCall(calls[0]), {
+        configDir: join(sb.profilesDir, "account3"),
+        args: "--dangerously-skip-permissions -c fix the bug --add-dir /tmp/a /tmp/b",
+      });
+      // The opening prompt and -c are gone: the conversation already has them.
+      assert.deepEqual(parseCall(calls[1]), {
+        configDir: join(sb.profilesDir, "account2"),
+        args: `--dangerously-skip-permissions --add-dir /tmp/a /tmp/b --resume ${SESSION} --effort max --model opus[1m]`,
+      });
+      assert.match(r.stderr, /Account 3 \(Client\) -> Account 2 \(Work\): reopening this conversation/);
+
+      const envs = sb.calls().filter((l) => l.startsWith("swap-env "));
+      assert.match(envs[0], /slot=\[3\] file=\[\S+ccc-swap\.[^/]+\/request\.json\]/);
+      assert.match(envs[1], /slot=\[2\]/);
+    } finally {
+      done();
+    }
+  });
+
+  test("each launch gets the hook through its own --settings file, which is gone once ccc exits", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { request: { session: SESSION, slot: "2", from: "3", effort: null } });
+      const r = sb.ccc(["3"], { env: env() });
+      assert.equal(r.status, 0, r.stderr);
+
+      const calls = claudeCalls(sb);
+      const file = swapSettingsOf(calls[0]);
+      assert.ok(file, `no --settings for /swap in: ${calls[0]}`);
+      assert.equal(existsSync(dirname(file)), false, "the request folder outlived ccc");
+      for (const n of [0, 1]) {
+        const copy = sb.readJson(join(sb.root, "swap-settings", `${n}.json`));
+        const hook = copy.hooks.UserPromptSubmit[0].hooks[0];
+        assert.equal(hook.type, "command");
+        assert.match(hook.command, /profiles\.cjs" swap-hook/);
+      }
+      // No effort recorded: none is passed, so the account starts on its own.
+      assert.equal(parseCall(calls[1]).args, `--dangerously-skip-permissions --resume ${SESSION}`);
+      // The profile's own settings.json never learns about the hook.
+      const settings = join(sb.profilesDir, "account3", "settings.json");
+      if (existsSync(settings)) assert.equal(sb.readJson(settings).hooks, undefined);
+      // The mod rides along on the same launch, and /swap is its alone.
+      assert.match(calls[0], new RegExp(`--plugin-dir ${join(sb.profilesDir, "marketplace", "ccc-swap").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} `));
+      for (const dir of ["account3", "account2"]) {
+        assert.equal(existsSync(join(sb.profilesDir, dir, "commands", "swap.md")), false);
+      }
+    } finally {
+      done();
+    }
+  });
+
+  test("/swap on its own asks which account, and the one picked gets the conversation", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { request: { session: SESSION, slot: null, from: "3", effort: "high" } });
+      const r = sb.ccc(["3"], { env: env(), input: "1\n" });
+      assert.equal(r.status, 0, r.stderr);
+      const calls = claudeCalls(sb);
+      assert.equal(calls.length, 2, calls.join("\n"));
+      assert.deepEqual(parseCall(calls[1]), {
+        configDir: "<unset>",
+        args: `--dangerously-skip-permissions --resume ${SESSION} --effort high`,
+      });
+    } finally {
+      done();
+    }
+  });
+
+  test("cancelling the list reopens the conversation where it was", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { request: { session: SESSION, slot: null, from: "3", effort: "max" } });
+      const r = sb.ccc(["3"], { env: env(), input: "q\n" });
+      assert.equal(r.status, 0, r.stderr);
+      const calls = claudeCalls(sb);
+      assert.equal(calls.length, 2, calls.join("\n"));
+      assert.deepEqual(parseCall(calls[1]), {
+        configDir: join(sb.profilesDir, "account3"),
+        args: `--dangerously-skip-permissions --resume ${SESSION} --effort max`,
+      });
+      assert.match(r.stderr, /Account 3 \(Client\): reopening this conversation/);
+    } finally {
+      done();
+    }
+  });
+
+  test("a request too old to belong to this quit is ignored", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { request: { session: SESSION, slot: "2", from: "3", effort: "max" }, ageMs: 10 * 60 * 1000 });
+      const r = sb.ccc(["3"], { env: env() });
+      assert.equal(r.status, 143, "ccc should end with Claude Code's own status");
+      assert.equal(claudeCalls(sb).length, 1);
+    } finally {
+      done();
+    }
+  });
+
+  test("without /swap, ccc ends with Claude Code's own exit status", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 7 });
+      const r = sb.ccc(["2"], { env: env() });
+      assert.equal(r.status, 7);
+      assert.equal(claudeCalls(sb).length, 1);
+    } finally {
+      done();
+    }
+  });
+
+  test("a --settings of the user's own is merged with the hook, never replaced", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const theirs = { theme: "dark", hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo mine" }] }] } };
+      const r = sb.ccc(["2", "--settings", JSON.stringify(theirs)], { env: env() });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(parseCall(claudeCalls(sb)[0]).args, "--dangerously-skip-permissions");
+      const copy = sb.readJson(join(sb.root, "swap-settings", "0.json"));
+      assert.equal(copy.theme, "dark");
+      assert.equal(copy.hooks.UserPromptSubmit.length, 2);
+      assert.equal(copy.hooks.UserPromptSubmit[0].hooks[0].command, "echo mine");
+      assert.match(copy.hooks.UserPromptSubmit[1].hooks[0].command, /swap-hook/);
+    } finally {
+      done();
+    }
+  });
+
+  test("an older ccc's /swap command file is taken out again; one of the user's own stays", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const ours = join(sb.profilesDir, "account2", "commands", "swap.md");
+      const theirs = join(sb.profilesDir, "account3", "commands", "swap.md");
+      mkdirSync(dirname(ours), { recursive: true });
+      mkdirSync(dirname(theirs), { recursive: true });
+      writeFileSync(ours, "old text <!-- ccc:swap: written by ccc -->");
+      writeFileSync(theirs, "my own swap");
+      assert.equal(sb.ccc(["2"], { env: env() }).status, 0);
+      assert.equal(sb.ccc(["3"], { env: env() }).status, 0);
+      assert.equal(existsSync(ours), false);
+      assert.equal(readFileSync(theirs, "utf8"), "my own swap");
+    } finally {
+      done();
+    }
+  });
+
+  const PYTHON3 = spawnSync("python3", ["-c", "1"], { env: { PATH: "/usr/bin:/bin" } }).status === 0;
+  const logins = (a3, a2) => {
+    sb.writeJson(join(sb.profilesDir, "account3", ".claude.json"), { oauthAccount: { accountUuid: a3, emailAddress: "client@example.com" } });
+    sb.writeJson(join(sb.profilesDir, "account2", ".claude.json"), { oauthAccount: { accountUuid: a2, emailAddress: "work@example.com" } });
+  };
+
+  test("onto another Claude login, the conversation reopens through answer-copy.py", { skip: !PYTHON3 && "python3 is not installed" }, () => {
+    fresh();
+    try {
+      logins("uuid-3", "uuid-2");
+      writeSwapStub(sb, { request: { session: SESSION, slot: "2", from: "3", effort: "max" } });
+      const r = sb.ccc(["3"], { env: env() });
+      assert.equal(r.status, 0, r.stderr);
+      const envs = sb.calls().filter((l) => l.startsWith("swap-env "));
+      assert.match(envs[0], /tty=\[no\]/);
+      assert.match(envs[1], /slot=\[2\].*tty=\[yes\]/, "the reopened Claude Code runs in answer-copy.py's terminal");
+      assert.match(r.stderr, /Claude Code asks to copy the conversation to work@example\.com: ccc answers for you\./);
+      assert.equal(parseCall(claudeCalls(sb)[1]).args, `--dangerously-skip-permissions --resume ${SESSION} --effort max`);
+    } finally {
+      done();
+    }
+  });
+
+  test("between slots on one Claude login, or with CCC_SWAP_ANSWER=0, it reopens directly", () => {
+    fresh();
+    try {
+      logins("same", "same");
+      writeSwapStub(sb, { request: { session: SESSION, slot: "2", from: "3", effort: null } });
+      assert.equal(sb.ccc(["3"], { env: env() }).status, 0);
+      assert.match(sb.calls().filter((l) => l.startsWith("swap-env "))[1], /tty=\[no\]/);
+
+      logins("uuid-3", "uuid-2");
+      rmSync(join(sb.root, "swap-ran"), { force: true });
+      writeFileSync(join(sb.root, "calls.log"), "");
+      const r = sb.ccc(["3"], { env: { ...env(), CCC_SWAP_ANSWER: "0" } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(sb.calls().filter((l) => l.startsWith("swap-env "))[1], /tty=\[no\]/);
+      assert.match(r.stderr, /choose "Copy to work@example\.com and continue", then Continue/);
+    } finally {
+      done();
+    }
+  });
+
+  test("each account gets /swap's plugin once, through claude plugin, and then no --plugin-dir", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const r = sb.ccc(["2"], { env: { ...env(), CCC_SWAP_PLUGIN: "1" } });
+      assert.equal(r.status, 0, r.stderr);
+      const calls = claudeCalls(sb);
+      const dir = join(sb.profilesDir, "account2");
+      const market = join(sb.profilesDir, "marketplace");
+      assert.equal(calls[0], `claude cfg=[${dir}] args=[plugin marketplace add ${market}]`);
+      assert.equal(calls[1], `claude cfg=[${dir}] args=[plugin install ccc-swap@ccc]`);
+      assert.equal(parseCall(calls[2]).args, "--dangerously-skip-permissions");
+      assert.doesNotMatch(calls[2], /--plugin-dir/);
+    } finally {
+      done();
+    }
+  });
+
+  test("a ccc started from a /swap hand-off answers the copy questions on its first launch", { skip: !PYTHON3 && "python3 is not installed" }, () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const r = sb.ccc(["2", "--resume", SESSION], { env: { ...env(), CCC_ANSWER_COPY: "1" } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(sb.calls().find((l) => l.startsWith("swap-env ")), /tty=\[yes\]/);
+    } finally {
+      done();
+    }
+  });
+
+  test("a ccc started inside Claude Code never hands its /swap to the outer one", () => {
+    fresh();
+    try {
+      writeSwapStub(sb, { firstExit: 0 });
+      const outer = join(sb.root, "outer", "request.json");
+      const r = sb.ccc(["2"], { env: { ...env(), CCC_SWAP_FILE: outer, CCC_SUPERVISOR_PID: "1", CCC_SLOT: "9" } });
+      assert.equal(r.status, 0, r.stderr);
+      const line = sb.calls().find((l) => l.startsWith("swap-env "));
+      assert.match(line, /slot=\[2\] file=\[\S+ccc-swap\.[^/]+\/request\.json\]/);
+      assert.ok(!line.includes(outer));
+    } finally {
+      done();
+    }
   });
 });

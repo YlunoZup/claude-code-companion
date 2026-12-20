@@ -48,13 +48,15 @@ describe("the request", () => {
     const { request } = toResponsesRequest(body(), opts());
     assert.match(request.instructions, /^You are GPT-6\.1-Sol \(gpt-6\.1-sol\), an OpenAI model, running inside Claude Code/);
     assert.match(request.instructions, /say GPT-6\.1-Sol\.\n\nYou are Claude Code/);
-    assert.match(request.instructions, /Be careful\.$/);
+    assert.match(request.instructions, /Be careful\.\n\nGPT routing efficiency:/);
+    assert.match(request.instructions, /full main-session history/);
+    assert.match(request.instructions, /Subject to security and project requirements/);
     assert.doesNotMatch(request.instructions, /billing-header/);
   });
 
   test("a plain string system prompt works too", () => {
     const { request } = toResponsesRequest(body({ system: "Only this." }), opts());
-    assert.match(request.instructions, /\n\nOnly this\.$/);
+    assert.match(request.instructions, /\n\nOnly this\.\n\nGPT routing efficiency:/);
   });
 
   test("nothing is stored at OpenAI, the answer streams, and Anthropic-only fields stay behind", () => {
@@ -268,7 +270,7 @@ describe("tools", () => {
 
   test("Claude Code's tools become functions; tools not loaded yet are left out", () => {
     const { request } = toResponsesRequest(body({ tools }), opts());
-    assert.deepEqual(request.tools.map((t) => t.type), ["function", "web_search", "function"]);
+    assert.deepEqual(request.tools.map((t) => t.type), ["function", "function", "web_search"]);
     assert.deepEqual(request.tools[0], {
       type: "function",
       name: "Bash",
@@ -306,7 +308,7 @@ describe("tools", () => {
       { name: "NotebookEdit", description: "edit", input_schema: { type: "object" }, defer_loading: true },
       { name: "DeferredToolPlaceholder", description: "never call", input_schema: { type: "object" }, defer_loading: true },
     ];
-    const before = toResponsesRequest(body({ tools: deferred }), opts()).request;
+    const before = toResponsesRequest(body({ tools: deferred, messages: [{ role: "user", content: "fetch it" }] }), opts()).request;
     assert.deepEqual(before.tools.map((t) => t.name), ["ToolSearch"]);
 
     const messages = [
@@ -315,8 +317,72 @@ describe("tools", () => {
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "tool_reference", tool_name: "WebFetch" }] }] },
     ];
     const after = toResponsesRequest(body({ tools: deferred, messages }), opts()).request;
-    assert.deepEqual(after.tools.map((t) => t.name), ["ToolSearch", "WebFetch"]);
+    assert.deepEqual(after.tools, before.tools);
+    assert.deepEqual(after.input.slice(0, before.input.length), before.input);
     assert.equal(after.input[2].output, "Tool WebFetch is loaded and can be called now.");
+    assert.equal(after.input[3].type, "additional_tools");
+    assert.equal(after.input[3].role, "developer");
+    assert.deepEqual(after.input[3].tools.map((t) => t.name), ["WebFetch"]);
+  });
+
+  test("successive discoveries append definitions once, without rewriting earlier input", () => {
+    const tools = [
+      { name: "ToolSearch", input_schema: { type: "object" } },
+      { name: "Fetch", input_schema: { type: "object" }, defer_loading: true },
+      { name: "Inspect", input_schema: { type: "object" }, defer_loading: true },
+    ];
+    const discovery = (id, names) => [
+      { role: "assistant", content: [{ type: "tool_use", id, name: "ToolSearch", input: { query: names.join(",") } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: names.map(tool_name => ({ type: "tool_reference", tool_name })) }] },
+    ];
+    const messages = [{ role: "user", content: "inspect the reference" }, ...discovery("t1", ["Fetch"])];
+    const first = toResponsesRequest(body({ tools, messages }), opts()).request;
+    const next = toResponsesRequest(body({ tools: [...tools].reverse(), messages: [...messages, ...discovery("t2", ["Inspect", "Fetch", "Unavailable"])] }), opts()).request;
+    assert.deepEqual(next.tools, first.tools);
+    assert.deepEqual(next.input.slice(0, first.input.length), first.input);
+    assert.deepEqual(next.input.filter(i => i.type === "additional_tools").flatMap(i => i.tools.map(t => t.name)), ["Fetch", "Inspect"]);
+    const revoked = toResponsesRequest(body({ tools: tools.filter(t => t.name !== "Fetch"), messages }), opts()).request;
+    assert.equal(revoked.input.some(i => i.type === "additional_tools"), false, "current request permissions determine which tools can be offered");
+    const fallback = toResponsesRequest(body({ tools, messages, tool_choice: { type: "tool", name: "Fetch", disable_parallel_tool_use: true } }), opts({ omit: new Set(["additional_tools"]) })).request;
+    assert.equal(fallback.input.some(i => i.type === "additional_tools"), false);
+    assert.deepEqual(fallback.tools.map(t => t.name), ["Fetch", "ToolSearch"]);
+    assert.deepEqual(fallback.tool_choice, { type: "function", name: "Fetch" });
+    assert.equal(fallback.parallel_tool_calls, false);
+  });
+
+  test("object-key and tool ordering do not churn the prompt or reduce reasoning", () => {
+    const schema = { type: "object", properties: { z: { type: "string", enum: ["z", "a"] }, a: { type: "number" } }, required: ["z", "a"] };
+    const reordered = { required: ["z", "a"], properties: { a: { type: "number" }, z: { enum: ["z", "a"], type: "string" } }, type: "object" };
+    const make = (input_schema, input) => body({
+      tools: [{ name: "Z", input_schema }, { name: "A", input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "Keep every part of this history." },
+        { role: "assistant", content: [{ type: "tool_use", id: "call", name: "Z", input }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call", content: "complete original output" }] },
+      ],
+      output_config: { effort: "max", format: { type: "json_schema", schema: input_schema } },
+    });
+    const a = make(schema, { z: "z", a: 1 });
+    const b = make(reordered, { a: 1, z: "z" });
+    b.tools.reverse();
+    const snapshot = JSON.stringify(a);
+    const one = toResponsesRequest(a, opts()).request;
+    const two = toResponsesRequest(b, opts()).request;
+    assert.equal(JSON.stringify(one), JSON.stringify(two));
+    assert.equal(JSON.stringify(a), snapshot, "normalization must not mutate caller data");
+    assert.equal(one.reasoning.effort, "max");
+    assert.deepEqual(one.include, ["reasoning.encrypted_content"]);
+    assert.equal(one.store, false);
+    assert.equal(one.input[0].content[0].text, "Keep every part of this history.");
+    assert.equal(one.input[2].output, "complete original output");
+  });
+
+  test("schema normalization preserves literal prototype keys as data", () => {
+    const schema = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"}},"required":["__proto__"]}');
+    const { request } = toResponsesRequest(body({ tools: [{ name: "Fixture", input_schema: schema }] }), opts());
+    assert.equal(Object.hasOwn(request.tools[0].parameters.properties, "__proto__"), true);
+    assert.deepEqual(request.tools[0].parameters, schema);
+    assert.equal(Object.getPrototypeOf(request.tools[0].parameters.properties), Object.prototype);
   });
 
   test("Anthropic's web search becomes OpenAI's, asking for the pages it read", () => {
@@ -507,6 +573,20 @@ describe("the answer", () => {
 
 describe("errors", () => {
   const err = (status, code, message = "m", param = null) => toAnthropicError(status, JSON.stringify({ error: { code, message, param } }));
+
+  test("provider cache reporting and reasoning are kept separate from client token accounting", () => {
+    const missing = run([{ type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 2 } } }]).t;
+    assert.equal(missing.usageDetails.cached_tokens_reported, false);
+    assert.equal(missing.usageDetails.cache_write_tokens_reported, false);
+    assert.equal(missing.usageDetails.reasoning_tokens, undefined);
+    const reported = run([{ type: "response.completed", response: { usage: {
+      input_tokens: 100, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 80, output_tokens_details: { reasoning_tokens: 70 },
+    } } }]).t;
+    assert.deepEqual(reported.usageDetails, { cached_tokens_reported: true, cache_write_tokens_reported: true, reasoning_tokens: 70 });
+    assert.equal(reported.message.usage.output_tokens, 80, "reasoning is already included in total output");
+    assert.equal("reasoning_tokens" in reported.message.usage, false, "diagnostics do not change the Anthropic usage schema");
+  });
 
   test("the plan's usage limit: 429, not retried, and where to manage it", () => {
     const e = err(429, "subscription_sharing_usage_limit_exceeded");

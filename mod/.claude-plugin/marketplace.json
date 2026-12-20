@@ -1,0 +1,13 @@
+{
+  "name": "ccc",
+  "owner": {
+    "name": "Claude Code Companion"
+  },
+  "plugins": [
+    {
+      "name": "ccc-swap",
+      "source": "./ccc-swap",
+      "description": "/swap: carry this conversation over to another ccc account, picked from a list with live usage"
+    }
+  ]
+}

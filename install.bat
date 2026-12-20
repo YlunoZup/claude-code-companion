@@ -98,6 +98,13 @@ for %%f in (chatgpt.cjs translate.cjs router.cjs) do (
 )
 echo   [ OK] Installed chatgpt.cjs, translate.cjs and router.cjs
 
+:: ── /swap: the same files as install.sh; the Windows launcher does not offer /swap yet ──
+copy /Y "%SCRIPT_DIR%src\answer-copy.py" "%PROFILES_DIR%\answer-copy.py" >nul
+if exist "%PROFILES_DIR%\swap-mod" rmdir /S /Q "%PROFILES_DIR%\swap-mod"
+if exist "%PROFILES_DIR%\marketplace" rmdir /S /Q "%PROFILES_DIR%\marketplace"
+xcopy /E /I /Q /Y "%SCRIPT_DIR%mod" "%PROFILES_DIR%\marketplace" >nul
+echo   [ OK] Installed answer-copy.py and the /swap plugin (ccc-swap) in the marketplace folder
+
 :: ── Copy config (if not exists) ─────────────────────────────
 if not exist "%PROFILES_DIR%\config.json" (
     copy /Y "%SCRIPT_DIR%config.example.json" "%PROFILES_DIR%\config.json" >nul

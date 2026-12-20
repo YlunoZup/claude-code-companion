@@ -69,6 +69,31 @@ Run `ccc` to get the interactive picker. Every account shows who it is signed in
 - **ChatGPT** is the account `ccc gpt login` adds: Claude Code on the [GPT models](#gpt-models). A Claude account set to always offer them as well is marked **+ GPT models**.
 - Press a number to launch that account, **r** to fetch the usage again, **q** to quit. `ccc list` prints the same overview without the prompt.
 
+## Swapping Accounts Mid-Conversation
+
+When an account runs out, or any time you would rather be on another one, type this inside Claude Code:
+
+```
+/swap        # a list of your accounts, each with how much it has left
+/swap 2      # straight to account 2
+```
+
+`/swap` opens the list in Claude Code's own question dialog, the way `/effort` does: the accounts with the most left first, up to four, and any other account number typed under **Other**. Pick one and the **same conversation** carries on there, at the same effort level, on the same model: no Ctrl+C, no `ccc` again, no `/resume`, no `/effort`. It never reaches the model, so it works on an account that is out of usage: press Esc on Claude Code's limit message, then type `/swap`.
+
+Claude Code reloads for a second or two on the way, because a running Claude Code stays on the account it started with. It also remembers which Claude account a conversation belongs to, and before one continues under another it asks twice: whether to copy the conversation to this account, then to confirm. `ccc` answers both for you, so the swap needs no hand on the keyboard. It presses Enter only on the option it has just seen highlighted, by that option's full wording; a screen it does not recognise, or a key you press meanwhile, leaves the question to you. Any other question Claude Code asks on the way, such as whether to trust the folder, is yours. The conversation goes on as a copy owned by the new account, and the original stays with the account that started it. Set `CCC_SWAP_ANSWER=0` to answer those two yourself; `ccc` then says which answers carry on.
+
+Nothing needs setting up: `install.sh` installs it, and `/swap` is then in every session of every account, however the session was opened: by `ccc`, by `/resume`, by Claude Code's background service, or by a plain `claude`. What is installed:
+
+- **The `ccc-swap` plugin**, from a marketplace of `ccc`'s own in `~/.claude-profiles/marketplace`, installed in each account with Claude Code's own `claude plugin` commands (which add it to that account's `settings.json`). It adds `/swap` and shows the list. `install.sh` installs it in every account in `config.json`, and `ccc` installs it in an account added later the first time it starts it; a new `ccc` brings the plugin up to date the same way. `claude plugin disable ccc-swap@ccc` turns it off for an account, and `ccc` leaves it off.
+- **`~/.claude-profiles/answer-copy.py`**, which starts the reopened Claude Code in a terminal of its own and gives the two answers. It needs `python3`; without it, `/swap` still works and the two questions are yours.
+- **A `UserPromptSubmit` hook**, through a `--settings` file of each launch's own (merged with any `--settings` you pass), for a Claude Code too old to load the plugin: there `/swap` closes Claude Code, shows `ccc`'s own account picker, and reopens the conversation on the account picked.
+
+How it fits together: `ccc` stays running behind every Claude Code it starts instead of handing the terminal over. `/swap` there leaves a request with the conversation and its effort level for that `ccc`, and asks Claude Code to close; `ccc` starts the chosen account with `--resume <conversation> --effort <level>` plus the options you started with (`-c`, `--resume` and the opening prompt are dropped, since the conversation already has them). In a session no `ccc` is behind, such as one `/resume` or the background service opened, `/swap` hands the terminal to `ccc` on the chosen account instead, the way Claude Code hands it to an editor, and the conversation carries on there the same way; when you quit it, the session you swapped from closes too, since the conversation moved on without it. The model is the one the account you left was set to, so an `opus[1m]` conversation keeps its 1M-token context; an account on the GPT models keeps its own. All accounts share one session history, which is what lets the conversation follow.
+
+A session that was already open before `/swap` was installed has not loaded it, and needs opening again once.
+
+`/swap` works on macOS and Linux; the Windows launcher does not offer it yet.
+
 ## GPT Models
 
 With a ChatGPT plan, Claude Code can run on the GPT models too. It is still Claude Code — its screen, tools, slash commands, `CLAUDE.md`, configured MCP servers and hooks — with a GPT model answering instead of Claude. Codex is never the coding agent; an installed Codex is used only for the optional [usage lookup](#chatgpt-usage-figures).
@@ -88,6 +113,27 @@ In `/model` the GPT models appear as rows marked **ChatGPT plan**. On a Claude a
 
 On the ChatGPT account, every model request goes to OpenAI: Claude Code's Haiku helper names map to a smaller GPT model, and other Claude model aliases map to the primary GPT model. The header may read `API Usage Billing`, and `/cost` can show estimates based on the Claude alias's list prices; neither is a billing receipt. GPT requests use ccc's ChatGPT OAuth sign-in, with no API-key fallback. Connected-app credit spending can still cost extra if you enable it in ChatGPT's usage settings; ccc does not inspect or change those purchasing preferences.
 
+### Multiple ChatGPT accounts
+
+Create a slot, then explicitly sign that slot in with ChatGPT:
+
+```bash
+ccc add Loopsmiths       # note the new slot number; for example, 7
+ccc gpt login 7          # convert slot 7 to GPT and choose its ChatGPT account
+ccc 7                   # run using only slot 7's ChatGPT identity
+ccc gpt status 7
+ccc gpt models 7
+ccc login 7             # after conversion, also signs this GPT slot in
+ccc gpt logout 7        # leaves slot 6 and every other identity signed in
+ccc gpt sync 1 7        # optionally merge account 1's public workflow into 7
+```
+
+Converting a slot preserves its name, Claude settings, existing Claude credentials and shared history. The existing primary ChatGPT sign-in stays in `~/.claude-profiles/chatgpt/`; independent slot 7 stores its own registration, credentials, catalogs, usage, locks and router sessions under `~/.claude-profiles/chatgpt/accounts/7/`. No credentials are copied between slots.
+
+New registrations do not send the previous account's email or ID-token hint. Choose the desired ChatGPT account on OpenAI's sign-in page; if browser cookies keep selecting another account, use its account-switching flow or open the printed link in a private browser window. An existing OpenAI registration is bound to its user/workspace: use `ccc gpt login 7 --new` to replace **only slot 7's** registration when changing that identity. Declining authorization keeps its previous saved sign-in.
+
+Without a number, management commands use the active GPT session's identity (`CCC_GPT_PROFILE`), or the first configured GPT slot outside a session. Explicit numbers override that context. Mixed Claude/GPT launches use the first configured GPT identity. Usage percentages are still shown only when Codex reports a matching email; another identity may correctly show an account mismatch instead of borrowing the primary account's figures.
+
 ### How it works
 
 `ccc gpt login` is OpenAI's [Sign in with ChatGPT plan usage](https://developers.openai.com/siwc/token-sharing-open-source), which OpenAI opened to open-source tools and personal projects that run locally. You approve **Claude Code Companion** once in the browser (existing registrations may still show `claude-multi-account`); its requests then count against your ChatGPT plan, and you can cap or cut off its share at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage). The sign-in is ccc's own, kept in `~/.claude-profiles/chatgpt/auth.json` (readable by you alone). Login/logout persistence and token refresh share a lock so a background refresh cannot restore signed-out credentials or overwrite a newer saved login. It never touches the Codex app's `~/.codex/auth.json`: OpenAI replaces the refresh token on every use, so two programs sharing one login would sign each other out.
@@ -99,7 +145,9 @@ A launch with the GPT models starts `router.cjs`, which listens on `127.0.0.1` f
 
 The GPT rows reach `/model` through a `modelPicker` setting passed with `--settings`. Each "behaves as" `claude-sonnet-5` for client-side capabilities, without changing the actual GPT model ID sent to OpenAI. Its auto-compact window is capped at the catalog's stated window: currently 500K for GPT-6.1-Sol and 272K for the other listed models. The statusline uses that GPT window rather than the Claude alias's 1M. This does not unlock 1M or prove full-window recall: catalog metadata, short conversations and compaction have been checked, but a successful full-window sentinel test has not. The router does not silently truncate history.
 
-A per-session key protects the loopback router. `~/.claude-profiles/chatgpt/router.log` records models, reasoning effort, status and reported token counts, never prompts or credentials. For a locally enforced stop sequence, generation is canceled before OpenAI sends final usage; the log marks those totals as incomplete rather than claiming zero usage.
+Tool and schema serialization is deterministic. Deferred functions are appended with `additional_tools` at the discovery results that load them, rather than repeatedly changing the initial tool list and invalidating the earlier prefix. If the endpoint refuses that input type, the router retries with the complete loaded tool list instead. Full main-session history, encrypted reasoning and the selected effort remain intact; GPT-specific guidance favors concise fresh-agent briefs when cloning the whole transcript is unnecessary. These changes improve cache eligibility, not a guaranteed cache hit or subscription discount; no unsupported cache-control or retention fields are forced onto the endpoint.
+
+A per-session key protects the loopback router. `~/.claude-profiles/chatgpt/router.log` records models, reasoning effort, status, reported token counts, cache-key/prefix fingerprints and provider reasoning counters, never prompts or credentials. Missing cache details are distinguished from a reported zero, and reasoning tokens are not added to output twice. For a locally enforced stop sequence, generation is canceled before OpenAI sends final usage; the log marks those totals as incomplete rather than claiming zero usage.
 
 ### ChatGPT usage figures
 
@@ -230,6 +278,10 @@ ccc 3 -r "fix the bug in auth.ts"
 # Every account, who it is signed in as, and its live usage
 ccc list
 
+# Inside Claude Code: carry the conversation over to another account
+/swap        # pick from the list
+/swap 2      # straight to account 2
+
 # GPT models on your ChatGPT plan (see "GPT Models" above)
 ccc gpt login              # sign in with ChatGPT; adds an account for them
 ccc 2 --gpt                # account 2 with the GPT models added to /model
@@ -244,7 +296,7 @@ ccc repair                 # check every account and fix what can be fixed
 ccc help                   # all of the above
 ```
 
-`ccc login` and `ccc logout` run Claude Code's own `claude auth login` and `claude auth logout` in that account's profile; anything after the number goes along, so `ccc login 3 --email you@example.com` pre-fills the sign-in page. `relogin` is another name for `login`.
+`ccc login` and `ccc logout` run Claude Code's own `claude auth login` and `claude auth logout` for Claude slots; anything after the number goes along, so `ccc login 3 --email you@example.com` pre-fills the sign-in page. For GPT slots they select that slot's ChatGPT sign-in instead. `relogin` is another name for `login`. To turn an existing Claude slot into an independent GPT account, use `ccc gpt login N` first.
 
 `ccc repair`, or `ccc repair 3` for one account, recreates a missing profile folder, relinks the shared session history and puts back a missing statusline. What only you can do — signing an account in, or giving a slot that duplicates another its own Claude account — it lists with the command that does it, and it exits non-zero while anything is left. It never rewrites a `settings.json` it cannot parse, or replaces a real `projects` folder.
 
@@ -349,7 +401,11 @@ claude-code-companion/
 │   ├── chatgpt.cjs             # Sign in with ChatGPT, and the GPT model list
 │   ├── router.cjs              # Local router: Claude requests to Anthropic, GPT ones to OpenAI
 │   ├── translate.cjs           # Anthropic Messages API <-> OpenAI Responses API
+│   ├── answer-copy.py          # /swap: answers Claude Code's copy-to-this-account questions
 │   └── statusline.js           # Statusline (account, model, branch, directory, context)
+├── mod/
+│   ├── .claude-plugin/         # marketplace.json: ccc's own plugin marketplace
+│   └── ccc-swap/               # /swap inside Claude Code: the plugin (a Claude Code mod)
 ├── test/                       # Test suite (node --test, no dependencies)
 ├── .github/workflows/ci.yml    # Cross-platform CI
 └── config.example.json         # Example account configuration
